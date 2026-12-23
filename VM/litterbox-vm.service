@@ -1,0 +1,24 @@
+[Unit]
+Description=LitterBox Windows sandbox (rootless Podman)
+# Optional EDR guest in the same repo; ignored when edr-vm.service is not
+# installed. Restart propagation is handled by PartOf= in edr-vm.service.
+Wants=edr-vm.service
+# The VM is the service: never stop retrying, whatever the exit code.
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=all
+Delegate=yes
+ExecStart=@REPO_DIR@/VM/run.sh
+ExecStop=-/usr/bin/podman stop -t 120 litterbox-windows
+Restart=always
+RestartSec=30
+# dockurr's guest exits 143 on the ACPI shutdown triggered by ExecStop.
+SuccessExitStatus=143
+TimeoutStartSec=600
+TimeoutStopSec=180
+KillMode=mixed
+
+[Install]
+WantedBy=default.target

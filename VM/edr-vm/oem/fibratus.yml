@@ -1,0 +1,108 @@
+# Fibratus configuration for the LitterBox EDR guest.
+# Emits rule alerts as JSON into the Windows Application event log
+# (Provider=Fibratus) so Whiskers can query them via GET /api/alerts/fibratus/since.
+
+aggregator:
+  flush-period: 500ms
+  flush-timeout: 4s
+
+alertsenders:
+  systray:
+    enabled: false
+    sound: true
+    quiet-mode: false
+  mail:
+    enabled: false
+  slack:
+    enabled: false
+  eventlog:
+    enabled: true
+    verbose: true
+    format: json
+
+api:
+  transport: localhost:8482
+  timeout: 5s
+
+debug-privilege: true
+forward: false
+
+filament:
+  name: ""
+
+filters:
+  match-all: true
+  rules:
+    enabled: true
+    from-paths:
+      - C:\Program Files\Fibratus\Rules\*.yml
+  macros:
+    from-paths:
+      - C:\Program Files\Fibratus\Rules\macros\*.yml
+
+handle:
+  init-snapshot: false
+  enumerate-handles: false
+
+evasion:
+  enabled: true
+
+event:
+  serialize-threads: false
+  serialize-modules: false
+  serialize-handles: false
+  serialize-pe: false
+  serialize-envs: false
+
+cap:
+  file: ""
+
+eventsource:
+  blacklist:
+    events:
+      - CloseFile
+      - RegCloseKey
+
+logging:
+  level: info
+
+output:
+  console:
+    enabled: false
+    colorize: true
+    format: pretty
+  elasticsearch:
+    enabled: false
+  amqp:
+    enabled: false
+  http:
+    enabled: false
+  eventlog:
+    enabled: false
+
+pe:
+  enabled: false
+  excluded-images:
+    - svchost.exe
+
+transformers:
+  remove:
+    enabled: false
+  rename:
+    enabled: false
+  replace:
+    enabled: false
+  tags:
+    enabled: false
+  trim:
+    enabled: false
+
+yara:
+  enabled: false
+  rule:
+    paths:
+      - path: ""
+        namespace: ""
+    strings:
+      - string:
+        namespace:

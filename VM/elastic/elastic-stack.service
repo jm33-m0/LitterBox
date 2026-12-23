@@ -1,0 +1,18 @@
+[Unit]
+Description=LitterBox Elastic stack - Elasticsearch, Kibana, Fleet Server, detection rules (rootless Podman)
+After=network-online.target
+Wants=network-online.target
+Before=edr-vm.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=@REPO_DIR@/VM/elastic
+ExecStart=@REPO_DIR@/VM/elastic/bootstrap.sh
+TimeoutStartSec=1800
+# Containers keep their own restart policy (unless-stopped) and are brought
+# back by podman-restart.service; this unit only ensures the stack exists and
+# that the rules/policies/API key are reconciled.
+
+[Install]
+WantedBy=default.target

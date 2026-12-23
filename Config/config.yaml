@@ -119,7 +119,7 @@ analysis:
       # RedEdr hard-codes C:\RedEdr for its PPL service, ELAM/kernel drivers,
       # injected DLL, web assets and Data directory. The installer creates a
       # directory junction C:\RedEdr -> C:\LitterBox\Scanners\RedEdr, so keep
-      # that layout (see Docker/install.ps1 and litterbox-vm/oem/install.ps1).
+      # that layout (see Docker/install.ps1 and VM/oem/install.ps1).
       tool_path: "C:\\RedEdr\\RedEdr.exe"
       # --etw: consume Kernel-Process / -File / -Network / -Audit-API ETW providers
       # --etwti: consume Microsoft-Windows-Threat-Intelligence via the PPL service

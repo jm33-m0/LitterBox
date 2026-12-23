@@ -82,6 +82,18 @@ desktop.ini
 /release-notes.md
 
 # ============================================================
-# Docker
+# Docker / local VM provisioning
 # ============================================================
-oem/
+/Docker/oem/
+
+# VM runtime state, generated secrets, and host-staged artifacts
+/VM/share/
+/VM/*.log
+/VM/elastic/.env
+/VM/oem/ssh_authorized_keys
+/VM/edr-vm/oem/Whiskers.exe
+/VM/edr-vm/oem/ssh_authorized_keys
+/VM/edr-vm/oem/enroll.cfg
+/VM/edr-vm/oem/ca.crt
+/VM/edr-vm/oem/backend
+/VM/edr-vm/oem/fibratus-*.msi

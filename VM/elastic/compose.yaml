@@ -1,0 +1,132 @@
+# Elastic stack for the LitterBox sandbox — Elasticsearch, Kibana, Fleet Server.
+#
+# This is the "separate VM box" that receives the telemetry Elastic Defend
+# collects on the EDR Windows guest and that LitterBox queries for detection
+# alerts (`.internal.alerts-security.alerts-default-*` and
+# `.ds-logs-endpoint.alerts-default-*`).
+#
+# Everything runs rootless under Podman; all state lives on the secondary
+# disk ($STACK_DIR) so the boxes survive reboots and container rebuilds.
+# Ports are published on 0.0.0.0 because the Windows guest reaches them
+# through pasta's host.containers.internal (169.254.1.2).
+
+name: litterbox-elastic
+
+services:
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}
+    container_name: elasticsearch
+    hostname: elasticsearch
+    networks: [elastic]
+    ports:
+      - "0.0.0.0:9200:9200"
+    environment:
+      - node.name=elasticsearch
+      - cluster.name=litterbox-edr
+      - discovery.type=single-node
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
+      - bootstrap.memory_lock=true
+      - xpack.security.enabled=true
+      - xpack.security.http.ssl.enabled=true
+      - xpack.security.http.ssl.key=certs/elasticsearch/elasticsearch.key
+      - xpack.security.http.ssl.certificate=certs/elasticsearch/elasticsearch.chain.pem
+      - xpack.security.http.ssl.certificate_authorities=certs/ca/ca.crt
+      - xpack.security.http.ssl.verification_mode=certificate
+      - xpack.security.transport.ssl.enabled=true
+      - xpack.security.transport.ssl.key=certs/elasticsearch/elasticsearch.key
+      - xpack.security.transport.ssl.certificate=certs/elasticsearch/elasticsearch.crt
+      - xpack.security.transport.ssl.certificate_authorities=certs/ca/ca.crt
+      - xpack.security.transport.ssl.verification_mode=certificate
+      - xpack.license.self_generated.type=basic
+      - ES_JAVA_OPTS=-Xms3g -Xmx3g
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    volumes:
+      - ${STACK_DIR}/elasticsearch/data:/usr/share/elasticsearch/data:Z
+      - ${STACK_DIR}/certs:/usr/share/elasticsearch/config/certs:z
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s --cacert config/certs/ca/ca.crt -u elastic:$${ELASTIC_PASSWORD} https://localhost:9200/_cluster/health | grep -qE '\"status\":\"(green|yellow)\"'"]
+      interval: 10s
+      timeout: 10s
+      retries: 120
+    restart: unless-stopped
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:${STACK_VERSION}
+    container_name: kibana
+    hostname: kibana
+    networks: [elastic]
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    ports:
+      - "0.0.0.0:5601:5601"
+    environment:
+      - SERVER_NAME=kibana
+      - SERVER_HOST=0.0.0.0
+      - ELASTICSEARCH_HOSTS=https://elasticsearch:9200
+      - ELASTICSEARCH_USERNAME=kibana_system
+      - ELASTICSEARCH_PASSWORD=${KIBANA_PASSWORD}
+      - ELASTICSEARCH_SSL_CERTIFICATEAUTHORITIES=config/certs/ca/ca.crt
+      - SERVER_SSL_ENABLED=true
+      - SERVER_SSL_CERTIFICATE=config/certs/kibana/kibana.crt
+      - SERVER_SSL_KEY=config/certs/kibana/kibana.key
+      - SERVER_SSL_CERTIFICATEAUTHORITIES=config/certs/ca/ca.crt
+      - XPACK_SECURITY_ENCRYPTIONKEY=${KIBANA_ENCRYPTION_KEY}
+      - XPACK_ENCRYPTEDSAVEDOBJECTS_ENCRYPTIONKEY=${KIBANA_ENCRYPTION_KEY}
+      - XPACK_REPORTING_ENCRYPTIONKEY=${KIBANA_ENCRYPTION_KEY}
+      - TELEMETRY_OPTIN=false
+    volumes:
+      - ${STACK_DIR}/certs:/usr/share/kibana/config/certs:z
+      - ${STACK_DIR}/kibana/data:/usr/share/kibana/data:Z
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -k -o /dev/null -w '%{http_code}' https://localhost:5601/api/status | grep -q 200"]
+      interval: 15s
+      timeout: 10s
+      retries: 120
+    restart: unless-stopped
+
+  fleet-server:
+    image: docker.elastic.co/elastic-agent/elastic-agent:${STACK_VERSION}
+    container_name: fleet-server
+    hostname: fleet-server
+    networks: [elastic]
+    depends_on:
+      kibana:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+    ports:
+      - "0.0.0.0:8220:8220"
+    user: root
+    environment:
+      - FLEET_ENROLL=1
+      - FLEET_SERVER_ENABLE=1
+      - FLEET_SERVER_POLICY_ID=fleet-server-policy
+      - KIBANA_FLEET_SETUP=1
+      - KIBANA_HOST=https://kibana:5601
+      - KIBANA_FLEET_USERNAME=elastic
+      - KIBANA_FLEET_PASSWORD=${ELASTIC_PASSWORD}
+      - KIBANA_FLEET_CA=/certs/ca/ca.crt
+      - FLEET_URL=https://fleet-server:8220
+      - FLEET_SERVER_CERT=/certs/fleet-server/fleet-server.crt
+      - FLEET_SERVER_CERT_KEY=/certs/fleet-server/fleet-server.key
+      - FLEET_SERVER_ELASTICSEARCH_HOST=https://elasticsearch:9200
+      - FLEET_SERVER_ELASTICSEARCH_CA=/certs/ca/ca.crt
+      - FLEET_CA=/certs/ca/ca.crt
+    volumes:
+      - ${STACK_DIR}/certs:/certs:z
+      - fleetserverdata:/usr/share/elastic-agent
+    restart: unless-stopped
+
+networks:
+  elastic:
+    name: elastic
+
+volumes:
+  # Named volume, not a bind mount: the elastic-agent image keeps its own
+  # binary under /usr/share/elastic-agent/data, and a bind mount would hide it.
+  fleetserverdata:
+    name: litterbox-fleetserverdata
