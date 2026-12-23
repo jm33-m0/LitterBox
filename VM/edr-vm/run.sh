@@ -28,12 +28,14 @@ RAM_SIZE="${RAM_SIZE:-5G}"
 CPU_CORES="${CPU_CORES:-2}"
 DISK_SIZE="${DISK_SIZE:-40G}"
 
-# Ports published on the host. LitterBox (in the other guest) reaches them
-# through pasta as host.containers.internal:<port>:
-#   18080 -> guest 8080   Whiskers agent (profile agent_url)
+# Ports published on the host for operator/debug access. LitterBox talks to
+# this guest over the shared container LAN (alias $EDR_AGENT_ALIAS, guest port
+# 8080), not through host.containers.internal:
+#   18080 -> guest 8080   Whiskers agent (host-published debug port)
 #   2223  -> guest 22     OpenSSH
 #   8007  -> guest 8006   dockurr web console
 ensure_storage_mount
+ensure_lab_network
 ensure_edr_image "$PRODUCT"
 mkdir -p "$STORAGE_DIR" "$SHARE_DIR"
 
@@ -77,8 +79,11 @@ exec podman run --rm \
   --stop-timeout 120 \
   -e "RAM_SIZE=$RAM_SIZE" \
   -e "CPU_CORES=$CPU_CORES" \
+  --network "$LAB_NETWORK" \
+  --network-alias "$EDR_AGENT_ALIAS" \
   -e "DISK_SIZE=$DISK_SIZE" \
   -e NETWORK=user \
+  -e "PASST_OPTS=-S dns.podman" \
   -e USER_PORTS=22,8080 \
   -e "USERNAME=${VM_USERNAME:-litterbox}" \
   -e "PASSWORD=${VM_PASSWORD:-sandbox123}" \

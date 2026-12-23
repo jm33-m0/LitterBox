@@ -12,6 +12,8 @@ CPU_CORES="${CPU_CORES:-2}"
 DISK_SIZE="${DISK_SIZE:-40G}"
 VERSION="${VERSION:-win11}"
 
+ensure_lab_network
+
 ensure_storage_mount
 if [ ! -f "$STORAGE_DIR/data.qcow2" ] && [ ! -f "$STORAGE_DIR/data.img" ]; then
   create_windows_overlay "$STORAGE_DIR"
@@ -50,8 +52,10 @@ exec podman run --rm \
   -e "VERSION=$VERSION" \
   -e "RAM_SIZE=$RAM_SIZE" \
   -e "CPU_CORES=$CPU_CORES" \
+  --network "$LAB_NETWORK" \
   -e "DISK_SIZE=$DISK_SIZE" \
   -e NETWORK=user \
+  -e "PASST_OPTS=-S dns.podman" \
   -e USER_PORTS=1337,8080,22 \
   -e "USERNAME=${VM_USERNAME:-litterbox}" \
   -e "PASSWORD=${VM_PASSWORD:-sandbox123}" \

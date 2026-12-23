@@ -7,8 +7,8 @@
 #
 # Everything runs rootless under Podman; all state lives on the secondary
 # disk ($STACK_DIR) so the boxes survive reboots and container rebuilds.
-# Ports are published on 0.0.0.0 because the Windows guest reaches them
-# through pasta's host.containers.internal (169.254.1.2).
+# Ports are published on 0.0.0.0 for host/operator access; guests reach the
+# stack over the shared Podman bridge network (litterbox) by container DNS name.
 
 name: litterbox-elastic
 
@@ -17,7 +17,7 @@ services:
     image: docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}
     container_name: elasticsearch
     hostname: elasticsearch
-    networks: [elastic]
+    networks: [elastic, litterbox]
     ports:
       - "0.0.0.0:9200:9200"
     environment:
@@ -57,7 +57,7 @@ services:
     image: docker.elastic.co/kibana/kibana:${STACK_VERSION}
     container_name: kibana
     hostname: kibana
-    networks: [elastic]
+    networks: [elastic, litterbox]
     depends_on:
       elasticsearch:
         condition: service_healthy
@@ -92,7 +92,7 @@ services:
     image: docker.elastic.co/elastic-agent/elastic-agent:${STACK_VERSION}
     container_name: fleet-server
     hostname: fleet-server
-    networks: [elastic]
+    networks: [elastic, litterbox]
     depends_on:
       kibana:
         condition: service_healthy
@@ -124,6 +124,9 @@ services:
 networks:
   elastic:
     name: elastic
+  litterbox:
+    external: true
+    name: ${LAB_NETWORK:-litterbox}
 
 volumes:
   # Named volume, not a bind mount: the elastic-agent image keeps its own

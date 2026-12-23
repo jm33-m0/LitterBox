@@ -7,36 +7,47 @@ set -euo pipefail
 ESBIN=/usr/share/elasticsearch/bin
 cd /certs
 
-if [ -f ca/ca.crt ] && [ -f elasticsearch/elasticsearch.chain.pem ] \
+# Bump when the SAN list changes so existing node certs are reissued while the
+# CA (and therefore existing agent trust) is preserved.
+SAN_VERSION=2
+
+if [ -f .san-version ] && [ "$(cat .san-version)" = "$SAN_VERSION" ] \
+  && [ -f ca/ca.crt ] && [ -f elasticsearch/elasticsearch.chain.pem ] \
   && [ -f kibana/kibana.crt ] && [ -f fleet-server/fleet-server.crt ]; then
   echo "certs already present"
   exit 0
 fi
 
-rm -rf ca.zip certs.zip instances.yml ca elasticsearch kibana fleet-server
-
-"$ESBIN/elasticsearch-certutil" ca --silent --pem -out /certs/ca.zip
-unzip -q -o /certs/ca.zip -d /certs
-rm -f /certs/ca.zip
+if [ -f ca/ca.crt ] && [ -f ca/ca.key ]; then
+  echo "reusing existing CA"
+else
+  rm -rf ca.zip ca
+  "$ESBIN/elasticsearch-certutil" ca --silent --pem -out /certs/ca.zip
+  unzip -q -o /certs/ca.zip -d /certs
+  rm -f /certs/ca.zip
+fi
 
 san_ips="127.0.0.1, 169.254.1.2"
 if [ -n "${EXTRA_SAN_IPS:-}" ]; then
   san_ips="$san_ips, $EXTRA_SAN_IPS"
 fi
 
+rm -rf certs.zip instances.yml elasticsearch kibana fleet-server
+
 cat > /certs/instances.yml <<EOF
 instances:
-  # The Windows EDR guest reaches every published port through pasta, which
-  # maps host.containers.internal to the host (169.254.1.2). The certs have to
-  # name those addresses or the agent rejects them at enrollment time.
+  # The Windows guests reach the stack over the shared Podman bridge network
+  # by container DNS name. Podman's resolver also exposes the dns.podman
+  # suffix, which Windows appends when resolving single-label names; the certs
+  # have to name every address the agent may use.
   - name: elasticsearch
-    dns: [elasticsearch, localhost, host.containers.internal, host.docker.internal]
+    dns: [elasticsearch, elasticsearch.dns.podman, localhost, host.containers.internal, host.docker.internal]
     ip: [$san_ips]
   - name: kibana
-    dns: [kibana, localhost, host.containers.internal, host.docker.internal]
+    dns: [kibana, kibana.dns.podman, localhost, host.containers.internal, host.docker.internal]
     ip: [$san_ips]
   - name: fleet-server
-    dns: [fleet-server, localhost, host.containers.internal, host.docker.internal]
+    dns: [fleet-server, fleet-server.dns.podman, localhost, host.containers.internal, host.docker.internal]
     ip: [$san_ips]
 EOF
 
@@ -53,4 +64,5 @@ cat /certs/elasticsearch/elasticsearch.crt /certs/ca/ca.crt \
 # Elasticsearch, Kibana and Fleet all run as non-root; the container's root
 # group can read.
 chmod -R a+rX /certs
+printf '%s\n' "$SAN_VERSION" > /certs/.san-version
 echo "certs generated"

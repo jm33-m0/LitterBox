@@ -274,6 +274,11 @@ if ($resolvedBackend -eq 'elastic') {
     Write-Log "enrolling Elastic Agent with Fleet at $($cfg['FLEET_URL'])"
 
     $agentExe = 'C:\Program Files\Elastic\Agent\elastic-agent.exe'
+    # Keep the CA on the guest's local disk so the service does not depend on
+    # the \\host.lan SMB share being ready at boot.
+    $caLocal = Join-Path $Config.OemDir 'ca.crt'
+    Copy-Item -LiteralPath (Resolve-Asset 'ca.crt') -Destination $caLocal -Force
+
     if (-not (Test-Path -LiteralPath $agentExe)) {
         $zip = Get-ChildItem -Path $Config.ShareDir, $Config.OemDir -Filter 'elastic-agent-*-windows-x86_64.zip' -File -ErrorAction SilentlyContinue |
             Select-Object -First 1 -ExpandProperty FullName
@@ -293,14 +298,13 @@ if ($resolvedBackend -eq 'elastic') {
         }
         if (-not $inner) { throw 'elastic-agent.exe not found in the staged archive' }
 
-        $ca = Resolve-Asset 'ca.crt'
         Push-Location $inner.FullName
         try {
             $res = Invoke-Native {
                 & .\elastic-agent.exe install --force --non-interactive `
                     --url=$($cfg['FLEET_URL']) `
                     --enrollment-token=$($cfg['ENROLL_TOKEN']) `
-                    --certificate-authorities=$ca
+                    --certificate-authorities=$caLocal
             }
             $res.Output | ForEach-Object { Write-Log "agent: $_" }
             if ($res.ExitCode -ne 0) {
@@ -315,27 +319,38 @@ if ($resolvedBackend -eq 'elastic') {
         Start-Sleep -Seconds 20
     }
     else {
-        Write-Log 'Elastic Agent already installed; leaving it enrolled'
+        Write-Log 'Elastic Agent already installed; checking Fleet enrollment'
         Enable-ElasticServices
     }
 
     # The installer's enrollment step can finish after `install` exits, and it
-    # reports success even when the enrollment itself failed. Enroll explicitly
-    # when the agent still says it is not in Fleet.
+    # reports success even when the enrollment itself failed. Re-enroll when
+    # the agent is not enrolled or still points at an old Fleet URL (for
+    # example after the lab moved off host.containers.internal).
     $statusRes = Invoke-Native { & $agentExe status }
     $status = ($statusRes.Output | Out-String)
     Write-Log "checking Fleet enrollment state (status exit $($statusRes.ExitCode))"
     if ($statusRes.ExitCode -ne 0) {
         Write-Log 'agent status probe failed right after install; will rely on service state' 'WARN'
     }
+    $inspectRes = Invoke-Native { & $agentExe inspect }
+    $inspect = ($inspectRes.Output | Out-String)
+    $needsEnroll = $false
     if ($status -match 'Not enrolled') {
-        Write-Log 'agent is not enrolled; running elastic-agent enroll'
-        $cfg = Read-EnrollCfg
-        $ca = Resolve-Asset 'ca.crt'
+        Write-Log 'agent is not enrolled'
+        $needsEnroll = $true
+    }
+    elseif ($inspect -notmatch [regex]::Escape($cfg['FLEET_URL'])) {
+        Write-Log "agent Fleet hosts do not include $($cfg['FLEET_URL'])"
+        $needsEnroll = $true
+    }
+    if ($needsEnroll) {
+        Write-Log "enrolling Elastic Agent with Fleet at $($cfg['FLEET_URL'])"
         $enrollRes = Invoke-Native {
-            & $agentExe enroll --url=$($cfg['FLEET_URL']) `
+            & $agentExe enroll --force `
+                --url=$($cfg['FLEET_URL']) `
                 --enrollment-token=$($cfg['ENROLL_TOKEN']) `
-                --certificate-authorities=$ca
+                --certificate-authorities=$caLocal
         }
         $enrollRes.Output | ForEach-Object { Write-Log "enroll: $_" }
         Write-Log "elastic-agent enroll exited $($enrollRes.ExitCode)"

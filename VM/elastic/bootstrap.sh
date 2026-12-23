@@ -4,8 +4,8 @@
 # Idempotent: re-running only fills in what is missing. Steps:
 #   1. TLS material (CA + per-node certs) in $STACK_DIR/certs
 #   2. Start Elasticsearch, Kibana and Fleet Server
-#   3. Point Fleet at the addresses the Windows guest can actually reach
-#      (pasta maps host.containers.internal -> the host)
+#   3. Point Fleet at the container DNS names the Windows guests reach over
+#      the shared Podman bridge network
 #   4. Install every prebuilt detection rule and enable it
 #   5. Create the Elastic Defend policy (EDRComplete preset) + Fleet Server policy
 #   6. Create a read-only API key for LitterBox and print the enrollment info
@@ -18,6 +18,9 @@ source "$SCRIPT_DIR/../common.sh"
 STACK_DIR="${STACK_DIR:-$MOUNT_POINT/elastic}"
 STACK_VERSION="${STACK_VERSION:-9.2.1}"
 COMPOSE=(podman-compose -f "$SCRIPT_DIR/compose.yaml")
+ELASTIC_HOST="${ELASTIC_HOST:-elasticsearch}"
+KIBANA_HOST="${KIBANA_HOST:-kibana}"
+FLEET_HOST="${FLEET_HOST:-fleet-server}"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -28,6 +31,15 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 # stopped container created but not started. An existing container is simply
 # started; a missing one is created. Apply compose changes with an explicit
 # `podman-compose down` first.
+ensure_container_lab_network() {
+  local svc="$1"
+  podman container exists "$svc" || return 0
+  if ! podman inspect "$svc" --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' \
+      | tr ' ' '\n' | grep -Fqx "$LAB_NETWORK"; then
+    podman network connect "$LAB_NETWORK" "$svc" >/dev/null
+  fi
+}
+
 stack_up() {
   local svc="$1"
   if podman container exists "$svc"; then
@@ -35,6 +47,7 @@ stack_up() {
   else
     "${COMPOSE[@]}" up -d "$svc" >/dev/null
   fi
+  ensure_container_lab_network "$svc"
 }
 
 # shellcheck source=/dev/null
@@ -43,15 +56,11 @@ if [ -f "$SCRIPT_DIR/.env" ]; then . "$SCRIPT_DIR/.env"; fi
 : "${ELASTIC_PASSWORD:?set ELASTIC_PASSWORD in $SCRIPT_DIR/.env}"
 : "${KIBANA_PASSWORD:?set KIBANA_PASSWORD in $SCRIPT_DIR/.env}"
 : "${KIBANA_ENCRYPTION_KEY:?set KIBANA_ENCRYPTION_KEY in $SCRIPT_DIR/.env}"
-export STACK_DIR STACK_VERSION ELASTIC_PASSWORD KIBANA_PASSWORD KIBANA_ENCRYPTION_KEY
+export STACK_DIR STACK_VERSION ELASTIC_PASSWORD KIBANA_PASSWORD KIBANA_ENCRYPTION_KEY LAB_NETWORK
 
 CA="$STACK_DIR/certs/ca/ca.crt"
 ES="https://127.0.0.1:9200"
 KB="https://127.0.0.1:5601"
-
-# Everything Fleet hands to agents has to name the address the Windows guest
-# sees, not the container-internal names.
-EDR_HOST="${EDR_HOST:-host.containers.internal}"
 
 log() { printf '\n==> %s\n' "$*"; }
 
@@ -104,6 +113,7 @@ wait_fleet() {
 }
 
 # ----------------------------------------------------------------- stack ---
+ensure_lab_network
 gen_certs
 
 log "starting elasticsearch"
@@ -136,20 +146,32 @@ stack_up fleet-server
 wait_fleet
 
 # ------------------------------------------------------ fleet addressing ---
-log "pointing Fleet at $EDR_HOST"
+log "pointing Fleet at $FLEET_HOST and Elasticsearch at $ELASTIC_HOST"
 fp=$(openssl x509 -in "$CA" -noout -fingerprint -sha256 \
   | cut -d= -f2 | tr -d ':' | tr 'A-Z' 'a-z')
 host_id=$(curl_kb "$KB/api/fleet/fleet_server_hosts" | jq -r '.items[0].id // empty')
 if [ -z "$host_id" ]; then
-  curl_kb -X POST "$KB/api/fleet/fleet_server_hosts" \
-    -d "{\"id\":\"fleet-default-host\",\"name\":\"default\",\"is_default\":true,\"host_urls\":[\"https://$EDR_HOST:8220\"]}" >/dev/null
+  code=$(curl_kb -X POST "$KB/api/fleet/fleet_server_hosts" \
+    -d "{\"id\":\"fleet-default-host\",\"name\":\"default\",\"is_default\":true,\"host_urls\":[\"https://$FLEET_HOST:8220\"]}" \
+    -o "$TMP_DIR/fleet-host.json" -w '%{http_code}')
 else
-  curl_kb -X PUT "$KB/api/fleet/fleet_server_hosts/$host_id" \
-    -d "{\"id\":\"$host_id\",\"name\":\"default\",\"is_default\":true,\"host_urls\":[\"https://$EDR_HOST:8220\"]}" >/dev/null
+  # Kibana rejects a request body that repeats the id on update.
+  code=$(curl_kb -X PUT "$KB/api/fleet/fleet_server_hosts/$host_id" \
+    -d "{\"name\":\"default\",\"is_default\":true,\"host_urls\":[\"https://$FLEET_HOST:8220\"]}" \
+    -o "$TMP_DIR/fleet-host.json" -w '%{http_code}')
 fi
-curl_kb -X PUT "$KB/api/fleet/outputs/fleet-default-output" \
+if [ "$code" != 200 ]; then
+  echo "failed to update Fleet server host ($code): $(cat "$TMP_DIR/fleet-host.json")" >&2
+  exit 1
+fi
+code=$(curl_kb -X PUT "$KB/api/fleet/outputs/fleet-default-output" \
   -d "{\"name\":\"default\",\"type\":\"elasticsearch\",\"is_default\":true,\"is_default_monitoring\":true,
-       \"hosts\":[\"https://$EDR_HOST:9200\"],\"ca_trusted_fingerprint\":\"$fp\"}" >/dev/null
+       \"hosts\":[\"https://$ELASTIC_HOST:9200\"],\"ca_trusted_fingerprint\":\"$fp\"}" \
+  -o "$TMP_DIR/fleet-output.json" -w '%{http_code}')
+if [ "$code" != 200 ]; then
+  echo "failed to update Fleet output ($code): $(cat "$TMP_DIR/fleet-output.json")" >&2
+  exit 1
+fi
 
 # ------------------------------------------------------------- rules ------
 log "installing the prebuilt detection rules package"
@@ -340,7 +362,7 @@ EDR_OEM_DIR="${EDR_OEM_DIR:-$SCRIPT_DIR/../edr-vm/oem}"
 if [ -d "$EDR_OEM_DIR" ]; then
   cat > "$EDR_OEM_DIR/enroll.cfg" <<EOF
 # Generated by elastic/bootstrap.sh. Consumed by C:\\OEM\\install.ps1.
-FLEET_URL=https://$EDR_HOST:8220
+FLEET_URL=https://$FLEET_HOST:8220
 ENROLL_TOKEN=$tok
 CA_FINGERPRINT=$fp
 EOF
@@ -357,19 +379,19 @@ if [ -d "$PROFILES_DIR" ]; then
   cat > "$PROFILES_DIR/elastic.yml" <<EOF
 # Generated by VM/elastic/bootstrap.sh - do not edit by hand.
 #
-# Payload flow: LitterBox --HTTP--> Whiskers (EDR guest, port 18080)
+# Payload flow: LitterBox --HTTP--> Whiskers (EDR guest, $EDR_AGENT_ALIAS:$EDR_AGENT_GUEST_PORT)
 #               --> Elastic Defend on the same guest
 #               --> this Elastic stack, queried for
 #                   .ds-logs-endpoint.alerts-default-* and
 #                   .internal.alerts-security.alerts-default-*
 #
-# Both Windows guests reach host-published container ports through pasta's
-# host.containers.internal alias (169.254.1.2).
+# Both Windows guests reach the EDR agent and Elastic stack over the shared
+# Podman bridge network ($LAB_NETWORK) by container DNS name.
 name: "elastic"
 display_name: "Elastic Defend (local lab)"
 
-agent_url: "http://$EDR_HOST:18080"
-elastic_url: "https://$EDR_HOST:9200"
+agent_url: "http://$EDR_AGENT_ALIAS:$EDR_AGENT_GUEST_PORT"
+elastic_url: "https://$ELASTIC_HOST:9200"
 elastic_apikey: "$b64key"
 elastic_verify_tls: false
 
@@ -390,9 +412,9 @@ fi
 
 cat <<EOF
 
-  Fleet URL        : https://$EDR_HOST:8220
-  Kibana           : https://$EDR_HOST:5601   (elastic / \$ELASTIC_PASSWORD)
-  ES               : https://$EDR_HOST:9200
+  Fleet URL        : https://$FLEET_HOST:8220
+  Kibana           : https://$KIBANA_HOST:5601   (elastic / \$ELASTIC_PASSWORD)
+  ES               : https://$ELASTIC_HOST:9200
   CA fingerprint   : $fp
   Enrollment token : $tok
   LitterBox key    : $(cat "$keyfile")

@@ -35,6 +35,22 @@ create_windows_overlay() {
   done
 }
 
+# Shared container LAN for the sandbox, active EDR guest and Elastic stack.
+# Windows guests reach each other and the stack through this bridge network
+# instead of host-published ports / host.containers.internal.
+LAB_NETWORK="${LAB_NETWORK:-litterbox}"
+EDR_AGENT_ALIAS="${EDR_AGENT_ALIAS:-edr-agent}"
+EDR_AGENT_GUEST_PORT="${EDR_AGENT_GUEST_PORT:-8080}"
+
+ensure_lab_network() {
+  # Serialize concurrent starts from the sandbox/EDR/Elastic units.
+  local lock="${XDG_RUNTIME_DIR:-/tmp}/litterbox-network.lock"
+  (
+    flock 9
+    podman network create --ignore "$LAB_NETWORK" >/dev/null
+  ) 9>"$lock"
+}
+
 SSH_KEY="${SSH_KEY:-$HOME/.ssh/litterbox-vm_ed25519}"
 SSH_OPTS=(
   -o BatchMode=yes

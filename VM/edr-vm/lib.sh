@@ -69,7 +69,8 @@ edr_image_exists() {
 # Windows image, plus the per-VM firmware/install state dockurr expects.
 # Reusing the base guest's MAC keeps Windows on the same Private network
 # profile with its OpenSSH firewall allow rule; each VM container has its own
-# user-mode network, so the EDR and sandbox VMs do not collide.
+# user-mode guest network, while containers share the lab bridge for
+# inter-VM traffic.
 clone_edr_image_from_base() {
   local product="$1" dir
   edr_product_valid "$product" || return 1

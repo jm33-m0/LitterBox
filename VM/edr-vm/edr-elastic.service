@@ -1,6 +1,7 @@
 [Unit]
 Description=LitterBox EDR Windows guest - Elastic Defend + Whiskers (rootless Podman)
-After=podman-restart.service elastic-stack.service
+After=podman-restart.service elastic-stack.service podman-user-wait-network-online.service
+Wants=podman-user-wait-network-online.service
 # Restarting or stopping the sandbox unit propagates to this optional EDR
 # unit; systemd ignores PartOf when this unit is not installed.
 PartOf=litterbox-vm.service
