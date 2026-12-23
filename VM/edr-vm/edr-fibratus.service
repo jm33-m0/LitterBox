@@ -1,0 +1,25 @@
+[Unit]
+Description=LitterBox EDR Windows guest - Fibratus + Whiskers (rootless Podman)
+After=podman-restart.service
+# Restarting or stopping the sandbox unit propagates to this optional EDR
+# unit; systemd ignores PartOf when this unit is not installed.
+PartOf=litterbox-vm.service
+# The VM is the service: never stop retrying, whatever the exit code.
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=all
+Delegate=yes
+ExecStart=@REPO_DIR@/VM/edr-vm/run.sh fibratus
+ExecStop=-/usr/bin/podman stop -t 120 litterbox-edr-fibratus
+Restart=always
+RestartSec=30
+# dockurr's guest exits 143 on the ACPI shutdown triggered by ExecStop.
+SuccessExitStatus=143
+TimeoutStartSec=600
+TimeoutStopSec=180
+KillMode=mixed
+
+[Install]
+WantedBy=default.target

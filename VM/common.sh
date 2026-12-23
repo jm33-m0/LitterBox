@@ -7,6 +7,34 @@ REPO_DIR="$(cd -- "$VM_DIR/.." && pwd)"
 MOUNT_POINT="${MOUNT_POINT:-/run/media/r/storage}"
 STORAGE_LABEL="${STORAGE_LABEL:-storage}"
 
+# Cached clean Windows 11 disk (Windows + OpenSSH, no EDR/Whiskers). Every
+# Windows VM disk is a thin qcow2 overlay backed by this image, so setup never
+# has to re-download the Windows ISO or reinstall the guest OS.
+WINDOWS_BASE_DIR="$MOUNT_POINT/windows-base"
+WINDOWS_CLEAN_IMAGE="$WINDOWS_BASE_DIR/windows-clean.qcow2"
+
+# Create a per-VM qcow2 overlay plus the dockurr boot/firmware state files.
+# The backing path is relative to the overlay directory so the same disk works
+# when $MOUNT_POINT is bind-mounted as /storage and windows-base as
+# /windows-base inside the VM container.
+create_windows_overlay() {
+  local dir="$1" meta backing
+  if [ ! -s "$WINDOWS_CLEAN_IMAGE" ]; then
+    echo "clean Windows base image is missing: $WINDOWS_CLEAN_IMAGE" >&2
+    return 1
+  fi
+  mkdir -p "$dir"
+  if [ ! -f "$dir/data.qcow2" ]; then
+    backing="$(realpath --relative-to="$dir" "$WINDOWS_CLEAN_IMAGE")"
+    qemu-img create -f qcow2 -F qcow2 -b "$backing" "$dir/data.qcow2" >&2
+  fi
+  for meta in windows.base windows.boot windows.ver windows.rom windows.vars windows.mac; do
+    if [ -f "$WINDOWS_BASE_DIR/$meta" ]; then
+      install -m 0644 "$WINDOWS_BASE_DIR/$meta" "$dir/$meta"
+    fi
+  done
+}
+
 SSH_KEY="${SSH_KEY:-$HOME/.ssh/litterbox-vm_ed25519}"
 SSH_OPTS=(
   -o BatchMode=yes

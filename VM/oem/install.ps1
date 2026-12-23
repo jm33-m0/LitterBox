@@ -180,7 +180,9 @@ function Install-DebugTools {
         try {
             New-Item -ItemType Directory -Path 'C:\Tools' -Force | Out-Null
             $zip = 'C:\Tools\apimonitor.zip'
-            & curl.exe -L -sS -m 300 -o $zip 'http://www.rohitab.com/download/api-monitor-v2r13-x86-x64.zip'
+            # The rohitab download endpoint redirects through an older HTTP
+            # server that drops connections; the final archive URL is stable.
+            & curl.exe -fsSL -m 300 -o $zip 'http://www.rohitab.com/site/files/downloads/2013/03/api-monitor-v2r13-x86-x64.zip'
             if ($LASTEXITCODE -ne 0) { throw "curl exited $LASTEXITCODE" }
             New-Item -ItemType Directory -Path $apiMonitorDir -Force | Out-Null
             & tar.exe -xf $zip -C $apiMonitorDir
@@ -196,13 +198,41 @@ function Install-DebugTools {
     [Environment]::SetEnvironmentVariable('_NT_SYMBOL_PATH', $symbols, 'Machine')
     New-Item -ItemType Directory -Path 'C:\symbols' -Force | Out-Null
 
+    # Expose every debugger/CLI helper on the machine PATH so an agent or
+    # analyst over SSH can invoke them directly (cdb, procdump, sigcheck,
+    # strings, handle, x64dbg, dnSpy.Console, SystemInformer, API Monitor).
+    $toolDirs = @(
+        'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64',
+        'C:\ProgramData\chocolatey\lib\sysinternals\tools',
+        'C:\ProgramData\chocolatey\lib\x64dbg.portable\tools\release\x64',
+        'C:\ProgramData\chocolatey\lib\x64dbg.portable\tools\release\x32',
+        'C:\ProgramData\chocolatey\lib\dnspy\tools',
+        'C:\Program Files\SystemInformer',
+        (Join-Path $apiMonitorDir 'API Monitor (rohitab.com)'),
+        'C:\Tools'
+    )
     $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
-    foreach ($dir in @('C:\Program Files (x86)\Windows Kits\10\Debuggers\x64', (Join-Path $apiMonitorDir 'API Monitor (rohitab.com)'), 'C:\Program Files\SystemInformer', 'C:\Tools')) {
-        if ((Test-Path -LiteralPath $dir) -and $machinePath -notlike "*$dir*") {
+    $pathEntries = @($machinePath -split ';' | ForEach-Object { $_.Trim().TrimEnd('\').ToLowerInvariant() } | Where-Object { $_ })
+    $pathUpdated = $false
+    foreach ($dir in $toolDirs) {
+        $norm = $dir.TrimEnd('\').ToLowerInvariant()
+        if ((Test-Path -LiteralPath $dir) -and ($norm -notin $pathEntries)) {
             $machinePath = "$machinePath;$dir"
-            [Environment]::SetEnvironmentVariable('Path', $machinePath, 'Machine')
+            $pathEntries += $norm
+            $pathUpdated = $true
             Write-Log "Added $dir to the machine PATH"
         }
+    }
+    if ($pathUpdated) {
+        [Environment]::SetEnvironmentVariable('Path', $machinePath, 'Machine')
+    }
+    $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+
+    # Sanity-check the command-line tools agents rely on and report any gaps.
+    foreach ($tool in @('cdb.exe', 'procdump.exe', 'sigcheck.exe', 'strings.exe', 'handle.exe', 'x64dbg.exe', 'dnSpy.Console.exe', 'SystemInformer.exe', 'apimonitor-x64.exe')) {
+        $found = Get-Command $tool -ErrorAction SilentlyContinue
+        if ($found) { Write-Log "debug tool ready: $tool -> $($found.Source)" }
+        else { Write-Log "debug tool missing on PATH: $tool" "WARNING" }
     }
 
     # symsrv's own HTTP path fails on this guest, so seed the cache with curl.

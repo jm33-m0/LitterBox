@@ -55,9 +55,9 @@ EDR_HOST="${EDR_HOST:-host.containers.internal}"
 
 log() { printf '\n==> %s\n' "$*"; }
 
-curl_es() { curl -sk --cacert "$CA" -u "elastic:$ELASTIC_PASSWORD" "$@"; }
+curl_es() { curl -s --cacert "$CA" -u "elastic:$ELASTIC_PASSWORD" "$@"; }
 curl_kb() {
-  curl -sk --cacert "$CA" -u "elastic:$ELASTIC_PASSWORD" \
+  curl -s --cacert "$CA" -u "elastic:$ELASTIC_PASSWORD" \
     -H 'kbn-xsrf: true' -H 'Content-Type: application/json' "$@"
 }
 
@@ -66,7 +66,7 @@ gen_certs() {
   mkdir -p "$STACK_DIR"/{certs,elasticsearch/data,kibana/data}
   podman run --rm --user 0 \
     -e "EXTRA_SAN_IPS=${EXTRA_SAN_IPS:-}" \
-    -v "$STACK_DIR/certs:/certs:Z" \
+    -v "$STACK_DIR/certs:/certs:z" \
     -v "$SCRIPT_DIR/gen-certs.sh:/gen-certs.sh:ro,Z" \
     "docker.elastic.co/elasticsearch/elasticsearch:$STACK_VERSION" \
     bash /gen-certs.sh
@@ -85,7 +85,7 @@ wait_es() {
 
 wait_kb() {
   for _ in $(seq 1 180); do
-    if [ "$(curl -sk --cacert "$CA" -o /dev/null -w '%{http_code}' "$KB/api/status")" = 200 ]; then
+    if [ "$(curl -s --cacert "$CA" -o /dev/null -w '%{http_code}' "$KB/api/status")" = 200 ]; then
       return 0
     fi
     sleep 5
@@ -157,11 +157,16 @@ curl_kb -X POST "$KB/api/fleet/epm/packages/security_detection_engine" \
   -d '{"force":true}' >/dev/null
 curl_kb -X POST "$KB/api/detection_engine/index" >/dev/null || true
 
+total=0
 for _ in $(seq 1 60); do
   total=$(curl_kb "$KB/api/detection_engine/rules/_find?per_page=1" | jq -r '.total // 0')
   [ "${total:-0}" -gt 0 ] && break
   sleep 5
 done
+if [ "${total:-0}" -le 0 ]; then
+  echo "prebuilt detection rules did not finish installing" >&2
+  exit 1
+fi
 echo "rules installed: $total"
 
 log "enabling every prebuilt rule"
@@ -188,8 +193,8 @@ curl_kb "$KB/api/detection_engine/rules/_find?per_page=5000&page=1" \
 # the scan window stays intact after shortening only the interval.
 jq -r '
   def dur($s):
-    ($s | capture("^(?<n>[0-9]+)(?<u>[smh])$"))
-    | ((.n | tonumber) * (if .u == "m" then 60 elif .u == "h" then 3600 else 1 end));
+    ($s | capture("^(?<n>[0-9]+)(?<u>[smhd])$"))
+    | ((.n | tonumber) * (if .u == "m" then 60 elif .u == "h" then 3600 elif .u == "d" then 86400 else 1 end));
   .data[]
   | select(
       (((.index // []) | map(tostring) | join(",") | test("logs-endpoint|endgame"))
@@ -207,7 +212,7 @@ if [ "$schedule_count" -gt 0 ]; then
   export KB CA ELASTIC_PASSWORD
   patch_rule_schedule() {
     local rule_id="$1" from="$2" code
-    code=$(curl -sk --cacert "$CA" -u "elastic:$ELASTIC_PASSWORD" \
+    code=$(curl -s --cacert "$CA" -u "elastic:$ELASTIC_PASSWORD" \
       -X PATCH -H 'kbn-xsrf: true' -H 'Content-Type: application/json' \
       "$KB/api/detection_engine/rules" \
       -d "{\"rule_id\":\"$rule_id\",\"interval\":\"1m\",\"from\":\"$from\"}" \
@@ -327,9 +332,10 @@ b64key=$(tr -d '\n' < "$keyfile" | base64 -w0)
 printf '%s\n' "$b64key" > "$STACK_DIR/litterbox-apikey.b64"
 chmod 600 "$STACK_DIR/litterbox-apikey.b64"
 
-# The EDR guest reads this file (and ca.crt) from \\host.lan\Data at first
-# logon; edr-vm/run.sh refreshes the copy on the share every boot. Writing it
-# here keeps a single source of truth for stack addressing.
+# Both EDR product guests (edr-elastic and edr-fibratus) read this file and
+# ca.crt from their \\host.lan\Data share at first logon; edr-vm/run.sh
+# refreshes the copy on each product's share every boot. Writing it here
+# keeps a single source of truth for stack addressing and shared credentials.
 EDR_OEM_DIR="${EDR_OEM_DIR:-$SCRIPT_DIR/../edr-vm/oem}"
 if [ -d "$EDR_OEM_DIR" ]; then
   cat > "$EDR_OEM_DIR/enroll.cfg" <<EOF
@@ -339,7 +345,6 @@ ENROLL_TOKEN=$tok
 CA_FINGERPRINT=$fp
 EOF
   cp -f "$CA" "$EDR_OEM_DIR/ca.crt"
-  printf 'elastic\n' > "$EDR_OEM_DIR/backend"
 fi
 
 # LitterBox reads its EDR profile from Config/edr_profiles/*.yml and builds
@@ -369,10 +374,10 @@ elastic_apikey: "$b64key"
 elastic_verify_tls: false
 
 # bootstrap.sh accelerates endpoint rules to a 1-minute schedule. Every
-# 1m rule executes at a different phase, so up to one full cycle (60s)
-# after the last payload event is needed before no further alerts can
-# appear; 75s adds ingest/query/settle margin without waiting two cycles.
-wait_seconds_for_alerts: 75
+# 1m rule executes at a different phase. Worst case is one full cycle
+# (60s) plus endpoint event shipping/ingest lag (~30s) and the analyzer's
+# 8s settle window; 120s leaves margin without waiting two cycles.
+wait_seconds_for_alerts: 120
 av_block_wait_seconds: 60
 # Payloads that check in are exercised through C2 while the EDR guest holds
 # them alive. The 240s window leaves room for first-use BOF builds and the

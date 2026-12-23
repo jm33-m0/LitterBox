@@ -2,7 +2,7 @@
 Description=LitterBox Elastic stack - Elasticsearch, Kibana, Fleet Server, detection rules (rootless Podman)
 After=network-online.target
 Wants=network-online.target
-Before=edr-vm.service
+Before=edr-elastic.service edr-fibratus.service
 
 [Service]
 Type=oneshot

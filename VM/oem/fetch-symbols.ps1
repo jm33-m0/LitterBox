@@ -127,11 +127,19 @@ foreach ($module in $Modules) {
 
         New-Item -ItemType Directory -Path $destDir -Force | Out-Null
         $url = "$Server/$($record.Pdb)/$($record.Key)/$($record.Pdb)"
-        & curl.exe -L -sS -m 300 -o $dest $url
-        if ($LASTEXITCODE -ne 0) { throw "curl exited $LASTEXITCODE" }
+        & curl.exe -fsSL -m 300 -o $dest $url
+        if ($LASTEXITCODE -ne 0) {
+            Remove-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue
+            throw "curl exited $LASTEXITCODE"
+        }
         if (-not (Test-Path -LiteralPath $dest)) { throw 'download produced no file' }
 
-        $magic = [Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($dest)[0..3])
+        $bytes = [System.IO.File]::ReadAllBytes($dest)
+        if ($bytes.Length -lt 4) {
+            Remove-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue
+            throw "downloaded file too small ($($bytes.Length) bytes)"
+        }
+        $magic = [Text.Encoding]::ASCII.GetString($bytes[0..3])
         if ($magic -eq 'MSCF') {
             # Symbol server returned the CAB (.pd_) form; expand it in place.
             $cab = "$dest.cab"

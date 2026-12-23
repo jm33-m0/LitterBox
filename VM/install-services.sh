@@ -10,14 +10,29 @@ mkdir -p "$UNIT_DIR"
 
 unit_sources=(
   "$VM_DIR/litterbox-vm.service"
-  "$VM_DIR/edr-vm/edr-vm.service"
+  "$VM_DIR/edr-vm/edr-elastic.service"
+  "$VM_DIR/edr-vm/edr-fibratus.service"
   "$VM_DIR/elastic/elastic-stack.service"
 )
+
+# Remove the old single-EDR unit if present.
+systemctl_user disable edr-vm.service >/dev/null 2>&1 || true
+rm -f "$UNIT_DIR/edr-vm.service"
 
 if [ "$#" -gt 0 ]; then
   enable_units=("$@")
 else
-  enable_units=(litterbox-vm.service edr-vm.service elastic-stack.service)
+  # Only one EDR product unit is enabled at a time: both publish the same
+  # host ports and share Whiskers/Elastic credentials. The active product is
+  # recorded in $MOUNT_POINT/edr-active (default: elastic).
+  active_edr="elastic"
+  if [ -f "$MOUNT_POINT/edr-active" ]; then
+    value="$(tr -d '[:space:]' < "$MOUNT_POINT/edr-active")"
+    case "$value" in
+      elastic|fibratus) active_edr="$value" ;;
+    esac
+  fi
+  enable_units=(litterbox-vm.service "edr-$active_edr.service" elastic-stack.service)
 fi
 
 for src in "${unit_sources[@]}"; do

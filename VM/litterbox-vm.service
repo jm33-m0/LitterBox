@@ -1,8 +1,8 @@
 [Unit]
 Description=LitterBox Windows sandbox (rootless Podman)
-# Optional EDR guest in the same repo; ignored when edr-vm.service is not
-# installed. Restart propagation is handled by PartOf= in edr-vm.service.
-Wants=edr-vm.service
+# The active EDR product unit (edr-elastic.service or edr-fibratus.service)
+# is enabled independently; restart propagation is handled by PartOf= in
+# those units.
 # The VM is the service: never stop retrying, whatever the exit code.
 StartLimitIntervalSec=0
 

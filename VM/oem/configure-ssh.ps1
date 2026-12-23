@@ -127,15 +127,32 @@ else {
 }
 Write-Log "sshd service: $((Get-Service sshd).Status), start type $((Get-Service sshd).StartType)"
 
+# Windows creates the OpenSSH rule for the Private profile only. A cloned
+# guest gets a new network profile (often Public) and would silently block
+# SSH, so widen the rule to every profile and mark the current network Private.
 $rule = Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue
+if (-not $rule) {
+    $rule = Get-NetFirewallRule -ErrorAction SilentlyContinue |
+        Where-Object { $_.DisplayName -match '^OpenSSH SSH Server \(sshd\)' } |
+        Select-Object -First 1
+}
 if ($rule) {
-    Enable-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' | Out-Null
+    Set-NetFirewallRule -Name $rule.Name -Profile Any -Enabled True | Out-Null
+    Write-Log "enabled firewall rule $($rule.Name) on all profiles"
 }
 else {
     New-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -DisplayName 'OpenSSH Server (sshd)' `
-        -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 | Out-Null
+        -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 -Profile Any | Out-Null
     Write-Log 'Created firewall rule OpenSSH-Server-In-TCP'
 }
+try {
+    Get-NetConnectionProfile -ErrorAction Stop |
+        Set-NetConnectionProfile -NetworkCategory Private -ErrorAction Stop
+}
+catch {
+    Write-Log "could not set network profile to Private: $($_.Exception.Message)"
+}
+Write-Log 'Updated OpenSSH firewall rule and network profile'
 
 # 5. PowerShell as the interactive shell (cmd.exe is useless for admin work).
 $shell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'

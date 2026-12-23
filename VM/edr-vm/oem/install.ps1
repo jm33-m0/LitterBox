@@ -38,6 +38,19 @@ function Write-Log {
     try { Add-Content -LiteralPath $Config.LogFile -Value $line -ErrorAction Stop } catch { }
 }
 
+# PS 5.1 turns native stderr into a terminating error under $ErrorActionPreference='Stop'.
+# Run native tools with Continue and return output + exit code explicitly.
+function Invoke-Native {
+    param([scriptblock]$Command)
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = & $Command 2>&1
+        return [pscustomobject]@{ Output = $output; ExitCode = $LASTEXITCODE }
+    }
+    finally { $ErrorActionPreference = $prevEap }
+}
+
 # Prefers the live share (the SMB mount dockurr exports as \\host.lan\Data) so
 # the stack can be re-bootstrapped without reinstalling the guest.
 function Resolve-Asset {
@@ -176,8 +189,9 @@ function Install-FibratusBackend {
 
     Set-Service -Name 'Fibratus' -StartupType Automatic -ErrorAction Stop
     Start-Service -Name 'Fibratus' -ErrorAction Stop
-    Start-Sleep -Seconds 3
     $svc = Get-Service -Name 'Fibratus'
+    $svc.WaitForStatus('Running', '00:00:30')
+    $svc.Refresh()
     Write-Log "Fibratus service: $($svc.Status)"
     if ($svc.Status -ne 'Running') { throw 'Fibratus service did not reach Running state' }
 }
@@ -264,24 +278,37 @@ if ($resolvedBackend -eq 'elastic') {
         $zip = Get-ChildItem -Path $Config.ShareDir, $Config.OemDir -Filter 'elastic-agent-*-windows-x86_64.zip' -File -ErrorAction SilentlyContinue |
             Select-Object -First 1 -ExpandProperty FullName
         if (-not $zip) { throw 'elastic-agent zip not found in the share or C:\OEM' }
-        if (-not (Test-Path -LiteralPath $Config.AgentDir)) {
-            Write-Log "expanding $zip"
-            Expand-Archive -LiteralPath $zip -DestinationPath $Config.AgentDir -Force
+        $inner = if (Test-Path -LiteralPath $Config.AgentDir) {
+            Get-ChildItem -LiteralPath $Config.AgentDir -Directory |
+                Where-Object { Test-Path (Join-Path $_.FullName 'elastic-agent.exe') } |
+                Select-Object -First 1
         }
-        $inner = Get-ChildItem -LiteralPath $Config.AgentDir -Directory |
-            Where-Object { Test-Path (Join-Path $_.FullName 'elastic-agent.exe') } |
-            Select-Object -First 1
+        if (-not $inner) {
+            Write-Log "expanding $zip"
+            Remove-Item -LiteralPath $Config.AgentDir -Recurse -Force -ErrorAction SilentlyContinue
+            Expand-Archive -LiteralPath $zip -DestinationPath $Config.AgentDir -Force
+            $inner = Get-ChildItem -LiteralPath $Config.AgentDir -Directory |
+                Where-Object { Test-Path (Join-Path $_.FullName 'elastic-agent.exe') } |
+                Select-Object -First 1
+        }
         if (-not $inner) { throw 'elastic-agent.exe not found in the staged archive' }
 
         $ca = Resolve-Asset 'ca.crt'
         Push-Location $inner.FullName
         try {
-            & .\elastic-agent.exe install --force --non-interactive `
-                --url=$($cfg['FLEET_URL']) `
-                --enrollment-token=$($cfg['ENROLL_TOKEN']) `
-                --certificate-authorities=$ca 2>&1 |
-                ForEach-Object { Write-Log "agent: $_" }
-            if ($LASTEXITCODE -ne 0) { throw "elastic-agent install exited $LASTEXITCODE" }
+            $res = Invoke-Native {
+                & .\elastic-agent.exe install --force --non-interactive `
+                    --url=$($cfg['FLEET_URL']) `
+                    --enrollment-token=$($cfg['ENROLL_TOKEN']) `
+                    --certificate-authorities=$ca
+            }
+            $res.Output | ForEach-Object { Write-Log "agent: $_" }
+            if ($res.ExitCode -ne 0) {
+                if (Test-Path -LiteralPath $agentExe) {
+                    Write-Log "elastic-agent install exited $($res.ExitCode); continuing to enrollment check" 'WARN'
+                }
+                else { throw "elastic-agent install exited $($res.ExitCode)" }
+            }
         }
         finally { Pop-Location }
 
@@ -295,16 +322,23 @@ if ($resolvedBackend -eq 'elastic') {
     # The installer's enrollment step can finish after `install` exits, and it
     # reports success even when the enrollment itself failed. Enroll explicitly
     # when the agent still says it is not in Fleet.
-    $status = (& $agentExe status 2>&1 | Out-String)
-    Write-Log 'checking Fleet enrollment state'
+    $statusRes = Invoke-Native { & $agentExe status }
+    $status = ($statusRes.Output | Out-String)
+    Write-Log "checking Fleet enrollment state (status exit $($statusRes.ExitCode))"
+    if ($statusRes.ExitCode -ne 0) {
+        Write-Log 'agent status probe failed right after install; will rely on service state' 'WARN'
+    }
     if ($status -match 'Not enrolled') {
         Write-Log 'agent is not enrolled; running elastic-agent enroll'
         $cfg = Read-EnrollCfg
         $ca = Resolve-Asset 'ca.crt'
-        & $agentExe enroll --url=$($cfg['FLEET_URL']) `
-            --enrollment-token=$($cfg['ENROLL_TOKEN']) `
-            --certificate-authorities=$ca 2>&1 |
-            ForEach-Object { Write-Log "enroll: $_" }
+        $enrollRes = Invoke-Native {
+            & $agentExe enroll --url=$($cfg['FLEET_URL']) `
+                --enrollment-token=$($cfg['ENROLL_TOKEN']) `
+                --certificate-authorities=$ca
+        }
+        $enrollRes.Output | ForEach-Object { Write-Log "enroll: $_" }
+        Write-Log "elastic-agent enroll exited $($enrollRes.ExitCode)"
         Start-Sleep -Seconds 20
         Write-Log 'enrollment re-check complete'
     }

@@ -1,5 +1,5 @@
 [Unit]
-Description=LitterBox EDR Windows guest - Elastic Defend/Fibratus + Whiskers (rootless Podman)
+Description=LitterBox EDR Windows guest - Elastic Defend + Whiskers (rootless Podman)
 After=podman-restart.service elastic-stack.service
 # Restarting or stopping the sandbox unit propagates to this optional EDR
 # unit; systemd ignores PartOf when this unit is not installed.
@@ -11,8 +11,8 @@ StartLimitIntervalSec=0
 Type=notify
 NotifyAccess=all
 Delegate=yes
-ExecStart=@REPO_DIR@/VM/edr-vm/run.sh
-ExecStop=-/usr/bin/podman stop -t 120 litterbox-edr
+ExecStart=@REPO_DIR@/VM/edr-vm/run.sh elastic
+ExecStop=-/usr/bin/podman stop -t 120 litterbox-edr-elastic
 Restart=always
 RestartSec=30
 # dockurr's guest exits 143 on the ACPI shutdown triggered by ExecStop.
