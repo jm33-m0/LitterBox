@@ -22,6 +22,12 @@ if ! ssh "${SSH_OPTS[@]}" -i "$SSH_KEY" -p "$ssh_port" \
   exit 0
 fi
 
+# Only the active EDR product profile belongs in the sandbox. Leaving a
+# previous product's YAML behind makes LitterBox advertise a profile whose EDR
+# VM is not running, so detection plans dispatch to the wrong backend first.
+ssh "${SSH_OPTS[@]}" -i "$SSH_KEY" -p "$ssh_port" \
+  litterbox@127.0.0.1 \
+  'powershell -NoProfile -Command "Remove-Item -Path C:\\LitterBox\\Config\\edr_profiles\\*.yml -Force -ErrorAction SilentlyContinue"'
 scp -O "${SSH_OPTS[@]}" -i "$SSH_KEY" -P "$ssh_port" \
   "$profile" "litterbox@127.0.0.1:C:/LitterBox/Config/edr_profiles/$name.yml" >&2
 scp -O "${SSH_OPTS[@]}" -i "$SSH_KEY" -P "$ssh_port" \

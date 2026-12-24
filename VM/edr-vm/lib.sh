@@ -288,6 +288,9 @@ switch_edr_vm() {
     return 1
   fi
   ensure_edr_vm_ready "$product" "${EDR_SWITCH_TIMEOUT:-600}"
+  if [ -x "$REPO_DIR/VM/apply-profile.sh" ]; then
+    "$REPO_DIR/VM/apply-profile.sh" "$product" >&2
+  fi
   echo "active EDR VM: $product ($(edr_unit_name "$product"))"
 }
 
