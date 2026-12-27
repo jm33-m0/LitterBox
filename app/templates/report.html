@@ -1234,9 +1234,37 @@
       {% set re_hooks = re_findings.api_hooks if re_findings else [] %}
       {% set re_sources = re_findings.sources if re_findings else [] %}
       {% set re_etwti_actions = (re_summary.etwti_by_action if re_summary else {}) or {} %}
-      {% set threat_signals = ['threatfound','threatdetect','detectionadded','malwarefound','protectionalert','detected'] %}
+      {% macro defender_is_threat(d) -%}
+        {%- if d.is_threat is defined and d.is_threat is not none -%}
+          {{- '1' if d.is_threat else '' -}}
+        {%- elif d.category is defined and d.category is not none -%}
+          {{- '1' if d.category == 'threat' else '' -}}
+        {%- else -%}
+          {%- set threat_signals = ['threatfound','threatdetect','detectionadded','malwarefound','protectionalert','detected'] -%}
+          {%- set neg_signals = ['notdetected','not_detected','not detected','nothreat','no_threat','no threat','nomalware','no_malware','no malware','not malicious','undetected'] -%}
+          {%- set non_verdicts = ['','null','none','n/a','unsupported','false','true','0','0x0','0x00000000','miss','hit','clean','benign','ok','success','pass','passed','allowed','skipped','bypassed','unknown','error','failed','timeout','pending','disabled','s_ok','status_success'] -%}
+          {%- set ns_d = namespace(hit=false) -%}
+          {%- if d.verdict is string -%}
+            {%- set v = d.verdict|trim|lower -%}
+            {%- if v and v not in non_verdicts -%}
+              {%- set neg = namespace(hit=false) -%}
+              {%- for n in neg_signals %}{% if n in v %}{% set neg.hit = true %}{% endif %}{% endfor -%}
+              {%- if not neg.hit %}{% set ns_d.hit = true %}{% endif -%}
+            {%- endif -%}
+          {%- endif -%}
+          {%- if not ns_d.hit and d.event -%}
+            {%- set evt = (d.event|string)|trim|lower -%}
+            {%- set neg = namespace(hit=false) -%}
+            {%- for n in neg_signals %}{% if n in evt %}{% set neg.hit = true %}{% endif %}{% endfor -%}
+            {%- if not neg.hit -%}
+              {%- for s in threat_signals %}{% if s in evt %}{% set ns_d.hit = true %}{% endif %}{% endfor -%}
+            {%- endif -%}
+          {%- endif -%}
+          {{- '1' if ns_d.hit else '' -}}
+        {%- endif -%}
+      {%- endmacro %}
       {% set ns = namespace(threat_hit=false) %}
-      {% for d in re_defender %}{% if d.verdict or d.event %}{% set evt = (d.event or '')|lower %}{% for s in threat_signals %}{% if s in evt %}{% set ns.threat_hit = true %}{% endif %}{% endfor %}{% if d.verdict %}{% set ns.threat_hit = true %}{% endif %}{% endif %}{% endfor %}
+      {% for d in re_defender %}{% if defender_is_threat(d)|length > 0 %}{% set ns.threat_hit = true %}{% endif %}{% endfor %}
 
       <div class="scanner">
         <div class="scanner-name">RedEdr</div>
@@ -1402,9 +1430,7 @@
               <thead><tr><th>Provider</th><th>Event</th><th>Scan Target</th><th>Verdict</th></tr></thead>
               <tbody>
                 {% for d in re_defender[:15] %}
-                  {% set evt = (d.event or '')|lower %}
-                  {% set is_threat = (d.verdict and (d.verdict|string)|trim) %}
-                  {% if not is_threat %}{% for s in threat_signals %}{% if s in evt %}{% set is_threat = true %}{% endif %}{% endfor %}{% endif %}
+                  {% set is_threat = defender_is_threat(d)|length > 0 %}
                   <tr>
                     <td class="mono">{{ d.provider or '—' }}</td>
                     <td class="mono">{{ d.event or '—' }}</td>
@@ -1421,9 +1447,7 @@
                   <thead><tr><th>Provider</th><th>Event</th><th>Scan Target</th><th>Verdict</th></tr></thead>
                   <tbody>
                     {% for d in re_defender[15:] %}
-                      {% set evt = (d.event or '')|lower %}
-                      {% set is_threat = (d.verdict and (d.verdict|string)|trim) %}
-                      {% if not is_threat %}{% for s in threat_signals %}{% if s in evt %}{% set is_threat = true %}{% endif %}{% endfor %}{% endif %}
+                      {% set is_threat = defender_is_threat(d)|length > 0 %}
                       <tr>
                         <td class="mono">{{ d.provider or '—' }}</td>
                         <td class="mono">{{ d.event or '—' }}</td>

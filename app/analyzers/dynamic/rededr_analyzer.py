@@ -74,7 +74,7 @@ def _as_str(value):
 #   - Bm* "internal state" (BmInternal, BmEtw) — Defender's own telemetry
 #     plumbing; not signal, hide by default.
 #   - Threat verdict events (ThreatFound, MalwareFound, etc.) or any event
-#     carrying a non-empty verdict field — actual detection.
+#     carrying a real verdict field — actual detection.
 _DEFENDER_INTERNAL_SUBSTRINGS = (
     'bminternal',
     'bmetw',
@@ -97,12 +97,191 @@ _DEFENDER_THREAT_SUBSTRINGS = (
     'detected',
 )
 
+# Negative phrases that override broad substrings like 'detected' / 'threat'
+# (e.g. 'AMSI_RESULT_NOT_DETECTED', 'NoThreatDetected', 'BmNotDetected').
+_DEFENDER_NEGATION_SUBSTRINGS = (
+    'notdetected',
+    'not_detected',
+    'not detected',
+    'nothreat',
+    'no_threat',
+    'no threat',
+    'nomalware',
+    'no_malware',
+    'no malware',
+    'not malicious',
+    'undetected',
+)
+
+# Defender puts cache/bookkeeping outcomes in result/verdict slots. These
+# placeholders are not threat verdicts.
+_DEFENDER_NON_VERDICTS = frozenset({
+    '',
+    'null',
+    'none',
+    'n/a',
+    'unsupported',
+    'false',
+    'true',
+    '0',
+    '0x0',
+    '0x00000000',
+    'miss',
+    'hit',
+    'clean',
+    'benign',
+    'ok',
+    'success',
+    'pass',
+    'passed',
+    'allowed',
+    'skipped',
+    'bypassed',
+    'unknown',
+    'error',
+    'failed',
+    'timeout',
+    'pending',
+    'disabled',
+    's_ok',
+    'status_success',
+})
+
+# Positive keywords that identify an actual threat verdict when it appears only
+# in a generic `result` field (without `threatname` / `threatid`).
+_DEFENDER_RESULT_THREAT_SUBSTRINGS = (
+    'threat',
+    'malware',
+    'detected',
+    'blocked',
+    'quarantine',
+    'infected',
+    'malicious',
+    'trojan',
+    'backdoor',
+    'ransom',
+    'exploit',
+    'hacktool',
+    'virus',
+    'spyware',
+    'worm',
+    'rootkit',
+    'virtool',
+    'pua:',
+    'behavior:',
+)
+
+
+def _clean_defender_str(value):
+    """Strip surrounding whitespace and quotes from string values; '' otherwise."""
+    if not isinstance(value, str):
+        return ''
+    return _strip_quotes(value.strip()).strip()
+
+
+def _is_zero_literal(text):
+    """True for zero literals such as '0', '00', '0x0', '0x00000000'."""
+    if not text:
+        return False
+    if text.lstrip('0') == '':
+        return True
+    try:
+        return int(text, 0) == 0
+    except (ValueError, TypeError):
+        return False
+
+
+def _is_numeric_code(text):
+    """True for bare decimal or hex status codes (e.g. '1', '-1', '0x80070005')."""
+    try:
+        int(text, 0)
+        return True
+    except (ValueError, TypeError):
+        return False
+
+
+def _has_negated_detection(lowered):
+    return any(s in lowered for s in _DEFENDER_NEGATION_SUBSTRINGS)
+
+
+def _is_defender_threat_event_name(event_name):
+    lowered = _as_str(event_name).lower()
+    if not lowered or _has_negated_detection(lowered):
+        return False
+    return any(s in lowered for s in _DEFENDER_THREAT_SUBSTRINGS)
+
+
+def _looks_like_threat_result(text):
+    """True when a generic `result` string explicitly indicates a detection."""
+    lowered = text.lower()
+    if (
+        not lowered
+        or lowered in _DEFENDER_NON_VERDICTS
+        or _is_zero_literal(lowered)
+        or _has_negated_detection(lowered)
+    ):
+        return False
+    return any(s in lowered for s in _DEFENDER_RESULT_THREAT_SUBSTRINGS)
+
+
+def _extract_defender_verdict(event, event_name=''):
+    """Extract a real threat verdict from a Defender ETW event, or None.
+
+    Checks fields in order of specificity:
+      1. `threatname` — real verdict if non-empty string and not a placeholder
+         or negated detection string.
+      2. `threatid`   — real verdict if positive integer (or positive numeric
+         string); 0 / -1 / booleans / placeholders are ignored.
+      3. `result`     — generic status/cache outcome field (often 'Miss', 'Hit',
+         HRESULTs, or ints). Only treated as a verdict when it explicitly
+         indicates a detection (or carries non-placeholder, non-numeric text
+         on an already threat-named event).
+    """
+    raw_name = _clean_defender_str(event.get('threatname'))
+    if raw_name:
+        lowered_name = raw_name.lower()
+        if (
+            lowered_name not in _DEFENDER_NON_VERDICTS
+            and not _is_zero_literal(lowered_name)
+            and not _has_negated_detection(lowered_name)
+        ):
+            return raw_name
+
+    raw_id = event.get('threatid')
+    if isinstance(raw_id, int) and not isinstance(raw_id, bool):
+        if raw_id > 0:
+            return str(raw_id)
+    elif isinstance(raw_id, str):
+        cleaned_id = _clean_defender_str(raw_id)
+        if cleaned_id:
+            try:
+                if int(cleaned_id, 0) > 0:
+                    return cleaned_id
+            except ValueError:
+                pass
+
+    raw_result = _clean_defender_str(event.get('result'))
+    if raw_result:
+        if _looks_like_threat_result(raw_result):
+            return raw_result
+        lowered_res = raw_result.lower()
+        if (
+            _is_defender_threat_event_name(event_name)
+            and lowered_res not in _DEFENDER_NON_VERDICTS
+            and not _is_zero_literal(lowered_res)
+            and not _has_negated_detection(lowered_res)
+            and not _is_numeric_code(raw_result)
+        ):
+            return raw_result
+
+    return None
+
 
 def _classify_defender_event(event_name, verdict):
     """Return one of 'threat' / 'scan' / 'internal' / 'other'."""
     if _is_defender_threat(event_name, verdict):
         return 'threat'
-    lowered = (event_name or '').lower()
+    lowered = _as_str(event_name).lower()
     if any(s in lowered for s in _DEFENDER_INTERNAL_SUBSTRINGS):
         return 'internal'
     if any(s in lowered for s in _DEFENDER_SCAN_SUBSTRINGS):
@@ -111,13 +290,16 @@ def _classify_defender_event(event_name, verdict):
 
 
 def _is_defender_threat(event_name, verdict):
-    if verdict and isinstance(verdict, str) and verdict.strip():
-        return True
-    if event_name:
-        lowered = event_name.lower()
-        if any(s in lowered for s in _DEFENDER_THREAT_SUBSTRINGS):
+    cleaned = _clean_defender_str(verdict)
+    if cleaned:
+        lowered_verdict = cleaned.lower()
+        if (
+            lowered_verdict not in _DEFENDER_NON_VERDICTS
+            and not _is_zero_literal(lowered_verdict)
+            and not _has_negated_detection(lowered_verdict)
+        ):
             return True
-    return False
+    return _is_defender_threat_event_name(event_name)
 
 
 class RedEdrAnalyzer(DynamicAnalyzer):
@@ -537,7 +719,7 @@ class RedEdrAnalyzer(DynamicAnalyzer):
                                 'stack_trace':    event.get('stack_trace', []),
                             })
                         elif provider == 'Microsoft-Antimalware-Engine':
-                            verdict = event.get('threatname') or event.get('threatid') or event.get('result')
+                            verdict = _extract_defender_verdict(event, event_name)
                             category = _classify_defender_event(event_name, verdict)
                             findings['defender_events'].append({
                                 'provider':    'antimalware_engine',
@@ -552,7 +734,7 @@ class RedEdrAnalyzer(DynamicAnalyzer):
                             })
                         elif _as_str(event.get('etw_process')).lower() == 'msmpeng.exe':
                             # Captured via --with-defendertrace: msmpeng activity touching our payload.
-                            verdict = event.get('threatname') or event.get('threatid') or event.get('result')
+                            verdict = _extract_defender_verdict(event, event_name)
                             category = _classify_defender_event(event_name, verdict)
                             findings['defender_events'].append({
                                 'provider':    'defender_trace',
