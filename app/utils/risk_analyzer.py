@@ -421,7 +421,7 @@ def _calculate_rededr_risk(dynamic_results, analysis_type, risk_factors):
     """Defender-only contribution from RedEdr telemetry.
 
     The analyzer classifies every defender_events entry as one of:
-      threat   — real detection (ThreatFound, non-empty verdict, etc.)
+      threat   — real detection (ThreatFound, real threat verdict, etc.)
       scan     — Defender behavior monitor actively engaged with our process
                  (BmModuleLoad / BmNotificationHandle* / BmOpenProcess)
       internal — Defender's own state plumbing (BmInternal / BmEtw)
