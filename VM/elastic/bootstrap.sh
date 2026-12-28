@@ -401,10 +401,10 @@ elastic_verify_tls: false
 # 8s settle window; 120s leaves margin without waiting two cycles.
 wait_seconds_for_alerts: 120
 av_block_wait_seconds: 60
-# Payloads that check in are exercised through C2 while the EDR guest holds
-# them alive. The 240s window leaves room for first-use BOF builds and the
-# runtime validation suite.
-exec_timeout_seconds: 240
+# Default hard cap on payload runtime. Keep short so regular submissions finish
+# promptly; pass `exec_timeout` at upload or analysis time for longer C2
+# runtime validation runs.
+exec_timeout_seconds: 60
 EOF
   chmod 600 "$PROFILES_DIR/elastic.yml"
   echo "wrote $PROFILES_DIR/elastic.yml"
