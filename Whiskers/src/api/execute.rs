@@ -209,6 +209,11 @@ pub async fn exec(
     let pid = child.id().unwrap_or(0);
     tracing::info!(pid, "Payload spawned");
 
+    // Attach the spawned process to a Windows Job Object so Whiskers tracks
+    // the entire process tree (e.g. fork-and-exit payloads whose children stay
+    // alive) and cleanly terminates all descendants on timeout kill.
+    let job = ProcessTreeJob::attach(&child);
+
     // Take stdout/stderr handles for the monitor task.
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -231,8 +236,8 @@ pub async fn exec(
         });
     }
 
-    // Detached monitor task — owns the Child, captures output, updates state on exit.
-    tokio::spawn(monitor_run(child, stdout, stderr, kill_rx, Arc::clone(&state)));
+    // Detached monitor task — owns the Child + Job Object, captures output, updates state on exit.
+    tokio::spawn(monitor_run(child, job, stdout, stderr, kill_rx, Arc::clone(&state)));
 
     Ok(Json(ExecResponse {
         status: "ok",
@@ -281,10 +286,12 @@ pub async fn kill(State(state): State<Arc<AppState>>) -> Json<KillResponse> {
     })
 }
 
-/// Watches the spawned child until it exits or until the kill channel fires,
-/// then captures stdout/stderr, deletes dropped files, and updates `RunState`.
+/// Watches the spawned child (and any descendants tracked by its Windows Job
+/// Object) until the process tree exits or until the kill channel fires, then
+/// captures stdout/stderr, schedules dropped-file cleanup, and updates `RunState`.
 async fn monitor_run(
     mut child: Child,
+    job: Option<ProcessTreeJob>,
     stdout: Option<tokio::process::ChildStdout>,
     stderr: Option<tokio::process::ChildStderr>,
     mut kill_rx: oneshot::Receiver<()>,
@@ -312,30 +319,73 @@ async fn monitor_run(
     });
 
     // Wait for either natural exit or kill request. After kill is requested,
-    // we still need to wait for the process to actually terminate so we can
-    // capture its (possibly partial) output.
+    // terminate the entire Job Object (parent + all children) and wait for
+    // exit so we capture partial output without leaving orphans.
     let mut killed = false;
-    let exit_status = loop {
-        tokio::select! {
-            result = child.wait() => break result,
-            kill_result = &mut kill_rx => {
-                if kill_result.is_ok() {
-                    if let Err(err) = child.start_kill() {
-                        tracing::warn!(pid, error = %err, "start_kill failed");
-                    } else {
-                        killed = true;
-                        tracing::info!(pid, "Sent kill to child process");
-                    }
+    let exit_status = tokio::select! {
+        result = child.wait() => result,
+        kill_result = &mut kill_rx => {
+            if kill_result.is_ok() {
+                killed = true;
+                if let Some(ref j) = job {
+                    j.terminate();
                 }
-                // Continue waiting for actual exit.
-                let exit = child.wait().await;
-                break exit;
+                if let Err(err) = child.start_kill() {
+                    tracing::warn!(pid, error = %err, "start_kill failed");
+                } else {
+                    tracing::info!(pid, "Sent kill to child process tree");
+                }
             }
+            child.wait().await
         }
     };
 
-    let stdout = stdout_task.await.unwrap_or_default();
-    let stderr = stderr_task.await.unwrap_or_default();
+    // If the root process exited on its own while descendant processes are
+    // still running inside the Job Object (e.g. fork-and-exit / daemonized
+    // payload), keep the run in `Running` state until all descendants exit or
+    // the orchestrator's exec timeout sends a kill signal.
+    if !killed {
+        if let Some(ref j) = job {
+            if j.active_processes() > 0 {
+                tracing::info!(
+                    pid,
+                    active = j.active_processes(),
+                    "Root process exited while child process(es) remain active; waiting on job"
+                );
+                loop {
+                    if j.active_processes() == 0 {
+                        break;
+                    }
+                    tokio::select! {
+                        kill_result = &mut kill_rx => {
+                            if kill_result.is_ok() {
+                                killed = true;
+                                j.terminate();
+                                tracing::info!(pid, "Terminated surviving child process tree on kill");
+                            }
+                            break;
+                        }
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    // Ensure the entire job is closed/terminated before awaiting pipe EOF so
+    // no lingering grandchild can hold stdout/stderr open indefinitely.
+    drop(job);
+
+    let stdout = tokio::time::timeout(std::time::Duration::from_secs(5), stdout_task)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_default();
+    let stderr = tokio::time::timeout(std::time::Duration::from_secs(5), stderr_task)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_default();
 
     let exit_code = exit_status.as_ref().ok().and_then(|s| s.code());
 
@@ -532,4 +582,200 @@ async fn parse_multipart(mut multipart: Multipart) -> Result<ExecForm, String> {
         executable_args,
         xor_key,
     })
+}
+
+/// Minimal Win32 Job Object wrapper that tracks the full descendant process
+/// tree of a spawned payload and terminates every process in the tree on
+/// timeout or handle close. No-op stub on non-Windows targets.
+#[cfg(target_os = "windows")]
+struct ProcessTreeJob {
+    handle: *mut std::ffi::c_void,
+}
+
+#[cfg(target_os = "windows")]
+unsafe impl Send for ProcessTreeJob {}
+
+// monitor_run holds &ProcessTreeJob across an await while polling the job.
+// The handle is only queried or terminated, and Drop closes it after the
+// monitor task finishes, so shared references are safe to send across threads.
+#[cfg(target_os = "windows")]
+unsafe impl Sync for ProcessTreeJob {}
+
+#[cfg(target_os = "windows")]
+impl ProcessTreeJob {
+    fn attach(child: &Child) -> Option<Self> {
+        use std::ffi::c_void;
+        use std::ptr::{null, null_mut};
+
+        #[repr(C)]
+        struct JobObjectBasicLimitInformation {
+            per_process_user_time_limit: i64,
+            per_job_user_time_limit: i64,
+            limit_flags: u32,
+            minimum_working_set_size: usize,
+            maximum_working_set_size: usize,
+            active_process_limit: u32,
+            affinity: usize,
+            priority_class: u32,
+            scheduling_class: u32,
+        }
+
+        #[repr(C)]
+        struct IoCounters {
+            read_operation_count: u64,
+            write_operation_count: u64,
+            other_operation_count: u64,
+            read_transfer_count: u64,
+            write_transfer_count: u64,
+            other_transfer_count: u64,
+        }
+
+        #[repr(C)]
+        struct JobObjectExtendedLimitInformation {
+            basic_limit_information: JobObjectBasicLimitInformation,
+            io_info: IoCounters,
+            process_memory_limit: usize,
+            job_memory_limit: usize,
+            peak_process_memory_used: usize,
+            peak_job_memory_used: usize,
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateJobObjectW(lp_job_attributes: *mut c_void, lp_name: *const u16) -> *mut c_void;
+            fn SetInformationJobObject(
+                h_job: *mut c_void,
+                job_object_information_class: u32,
+                lp_job_object_information: *const c_void,
+                cb_job_object_information_length: u32,
+            ) -> i32;
+            fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+            fn CloseHandle(h_object: *mut c_void) -> i32;
+        }
+
+        const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+
+        let proc_handle = child.raw_handle()? as *mut c_void;
+        let job = unsafe { CreateJobObjectW(null_mut(), null()) };
+        if job.is_null() {
+            tracing::warn!("CreateJobObjectW failed; falling back to root-PID tracking");
+            return None;
+        }
+
+        let mut info: JobObjectExtendedLimitInformation = unsafe { std::mem::zeroed() };
+        info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let set_ok = unsafe {
+            SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            )
+        };
+        if set_ok == 0 {
+            tracing::warn!("SetInformationJobObject(KILL_ON_JOB_CLOSE) failed");
+        }
+
+        let assign_ok = unsafe { AssignProcessToJobObject(job, proc_handle) };
+        if assign_ok == 0 {
+            tracing::warn!("AssignProcessToJobObject failed; falling back to root-PID tracking");
+            unsafe { CloseHandle(job) };
+            return None;
+        }
+
+        Some(Self { handle: job })
+    }
+
+    fn active_processes(&self) -> u32 {
+        use std::ffi::c_void;
+        use std::ptr::null_mut;
+
+        #[repr(C)]
+        struct JobObjectBasicAccountingInformation {
+            total_user_time: i64,
+            total_kernel_time: i64,
+            this_period_total_user_time: i64,
+            this_period_total_kernel_time: i64,
+            total_page_fault_count: u32,
+            total_processes: u32,
+            active_processes: u32,
+            total_terminated_processes: u32,
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn QueryInformationJobObject(
+                h_job: *mut c_void,
+                job_object_information_class: u32,
+                lp_job_object_information: *mut c_void,
+                cb_job_object_information_length: u32,
+                lp_return_length: *mut u32,
+            ) -> i32;
+        }
+
+        const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION_CLASS: u32 = 1;
+        let mut acct: JobObjectBasicAccountingInformation = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.handle,
+                JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION_CLASS,
+                (&mut acct as *mut JobObjectBasicAccountingInformation).cast::<c_void>(),
+                std::mem::size_of::<JobObjectBasicAccountingInformation>() as u32,
+                null_mut(),
+            )
+        };
+        if ok == 0 {
+            0
+        } else {
+            acct.active_processes
+        }
+    }
+
+    fn terminate(&self) {
+        use std::ffi::c_void;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn TerminateJobObject(h_job: *mut c_void, u_exit_code: u32) -> i32;
+        }
+
+        let ok = unsafe { TerminateJobObject(self.handle, 1) };
+        if ok == 0 {
+            tracing::warn!("TerminateJobObject failed");
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for ProcessTreeJob {
+    fn drop(&mut self) {
+        use std::ffi::c_void;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CloseHandle(h_object: *mut c_void) -> i32;
+        }
+
+        if !self.handle.is_null() {
+            unsafe { CloseHandle(self.handle) };
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+struct ProcessTreeJob;
+
+#[cfg(not(target_os = "windows"))]
+impl ProcessTreeJob {
+    fn attach(_child: &Child) -> Option<Self> {
+        None
+    }
+
+    fn active_processes(&self) -> u32 {
+        0
+    }
+
+    fn terminate(&self) {}
 }

@@ -36,7 +36,8 @@ utils:
 
 analysis:
   process:
-    init_wait_time: 5  # Time in seconds to wait for payload initialization
+    init_wait_time: 5        # Time in seconds to wait for payload initialization
+    max_child_processes: 16  # Safety cap on scanned descendant PIDs per run
   
   doppelganger:
     db:

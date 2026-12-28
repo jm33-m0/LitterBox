@@ -65,7 +65,11 @@ def extract_detection_counts(results):
 
         hsb_findings = results.get('hsb', {}).get('findings', {})
         if hsb_findings and hsb_findings.get('detections'):
-            counts['hsb'] = len(hsb_findings['detections'][0].get('findings', []))
+            counts['hsb'] = sum(
+                len(det.get('findings', []))
+                for det in hsb_findings['detections']
+                if isinstance(det, dict)
+            )
 
     except (TypeError, ValueError, IndexError):
         pass

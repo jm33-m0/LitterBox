@@ -138,6 +138,33 @@ class BlenderAnalyzer:
 
         if scanner_type == 'pe_sieve':
             if results.get('status') == 'completed' and 'findings' in results:
+                per_process = results.get('per_process')
+                if isinstance(per_process, list) and per_process:
+                    for entry in per_process:
+                        if not isinstance(entry, dict):
+                            continue
+                        pid = str(entry.get('pid', ''))
+                        process_name = entry.get('process_name') or 'unknown'
+                        proc_findings = entry.get('findings') or {}
+                        if not pid:
+                            continue
+                        process_key = f"{process_name}_{pid}"
+                        combined_processes[process_key] = {
+                            'process_name': process_name,
+                            'pid': pid,
+                            'iocs': [],
+                        }
+                        for detection_type, (ioc_type, desc_template, severity) in detection_mapping.items():
+                            count = proc_findings.get(detection_type, 0)
+                            if count > 0:
+                                combined_processes[process_key]['iocs'].append({
+                                    'type': ioc_type,
+                                    'description': f"{desc_template} ({count} instances)",
+                                    'severity': severity,
+                                    'scanner': 'pe_sieve',
+                                })
+                    return combined_processes
+
                 findings = results['findings']
                 pid = None
                 process_name = None
@@ -160,16 +187,16 @@ class BlenderAnalyzer:
                             'iocs': []
                         }
                     
-                    # Check each detection type
-                    for detection_type, (ioc_type, desc_template, severity) in detection_mapping.items():
-                        count = findings.get(detection_type, 0)
-                        if count > 0:
-                            combined_processes[process_key]['iocs'].append({
-                                'type': ioc_type,
-                                'description': f"{desc_template} ({count} instances)",
-                                'severity': severity,
-                                'scanner': 'pe_sieve'
-                            })
+                        # Check each detection type
+                        for detection_type, (ioc_type, desc_template, severity) in detection_mapping.items():
+                            count = findings.get(detection_type, 0)
+                            if count > 0:
+                                combined_processes[process_key]['iocs'].append({
+                                    'type': ioc_type,
+                                    'description': f"{desc_template} ({count} instances)",
+                                    'severity': severity,
+                                    'scanner': 'pe_sieve'
+                                })
 
         elif scanner_type == 'hollows_hunter':
             if results.get('status') == 'completed':

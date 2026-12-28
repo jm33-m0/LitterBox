@@ -21,69 +21,85 @@ export default {
 
         const data = results.findings || {};
         const summary = data.summary || {};
-        const firstDetection = (data.detections && data.detections.length > 0) ? data.detections[0] : null;
-        const hasFindings = !!(firstDetection && firstDetection.findings && firstDetection.findings.length > 0);
-        const processName = firstDetection?.process_name ?? 'N/A';
-        const processPid = firstDetection?.pid ?? 'N/A';
+        const detections = Array.isArray(data.detections) ? data.detections : [];
+        const detectionsWithFindings = detections.filter(
+            d => Array.isArray(d?.findings) && d.findings.length > 0
+        );
+        const hasFindings = detectionsWithFindings.length > 0;
+        const firstDetection = detections[0] || null;
+        const processLabel = detections.length > 1
+            ? `${detections.length} processes`
+            : (firstDetection?.pid ?? 'N/A');
 
         ctx.statsElement.innerHTML = statRow([
             { label: 'Status',   value: hasFindings ? 'Detected' : 'Clean', severity: hasFindings ? 'critical' : 'clean' },
             { label: 'Findings', value: summary.total_findings || 0,          severity: hasFindings ? 'critical' : 'info' },
             { label: 'Threads',  value: summary.scanned_threads || 0,         severity: 'info' },
-            { label: 'PID',      value: processPid,                           severity: 'info' },
+            { label: detections.length > 1 ? 'Processes' : 'PID', value: processLabel, severity: 'info' },
             { label: 'Duration', value: ((summary.duration || 0)).toFixed(3) + 's', severity: 'info' },
         ]);
 
         if (!hasFindings) {
-            ctx.element.innerHTML = cleanState('No sleep-pattern indicators', `Process ${processName} (PID ${processPid}) shows no beacon-like sleep behaviour.`);
+            const desc = detections.length > 1
+                ? `${detections.length} scanned processes show no beacon-like sleep behaviour.`
+                : `Process ${firstDetection?.process_name ?? 'N/A'} (PID ${firstDetection?.pid ?? 'N/A'}) shows no beacon-like sleep behaviour.`;
+            ctx.element.innerHTML = cleanState('No sleep-pattern indicators', desc);
             return;
         }
 
-        const findingsByThread = {};
-        firstDetection.findings.forEach(f => {
-            const tid = f.thread_id || 'process';
-            (findingsByThread[tid] = findingsByThread[tid] || []).push(f);
-        });
+        let html = '';
 
-        let html = `
-            <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px;">
-                <span class="lb-strong" style="color: var(--lb-accent);">${escapeHtml(processName)}</span>
-                <span class="lb-muted" style="font-size: 12px;">(PID ${escapeHtml(String(processPid))})</span>
-            </div>
-        `;
+        detectionsWithFindings.forEach(det => {
+            const processName = det.process_name ?? 'N/A';
+            const processPid = det.pid ?? 'N/A';
+            const roleBadge = det.is_root === false ? tag('info', 'CHILD') : '';
+            const findingsByThread = {};
+            det.findings.forEach(f => {
+                const tid = f.thread_id || 'process';
+                (findingsByThread[tid] = findingsByThread[tid] || []).push(f);
+            });
 
-        html += Object.entries(findingsByThread).map(([tid, items]) => `
-            <div class="lb-panel">
-                <div class="lb-panel-hdr">
-                    <span class="lb-glyph">▸</span>${tid === 'process' ? 'Process-wide Indicators' : `Thread ${tid}`}
-                    <span class="lb-panel-badge">${items.length}</span>
+            html += `
+                <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px; margin-top: 8px;">
+                    <span class="lb-strong" style="color: var(--lb-accent);">${escapeHtml(processName)}</span>
+                    <span class="lb-muted" style="font-size: 12px;">(PID ${escapeHtml(String(processPid))})</span>
+                    ${roleBadge}
                 </div>
-                <div class="lb-panel-body">
-                    ${items.map(f => {
-                        const sev = SEV_TO_TAG[f.severity] || 'info';
-                        const borderColor =
-                            sev === 'critical' ? 'rgba(248, 113, 113, 0.22)' :
-                            sev === 'medium'   ? 'rgba(250, 204, 21, 0.22)' :
-                                                 'var(--lb-border-hi)';
-                        return `
-                            <div style="border: 1px solid ${borderColor}; padding: 10px; margin-bottom: 8px;">
-                                <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom: 6px;">
-                                    <span class="lb-strong" style="font-size: 13px;">${escapeHtml(f.type)}</span>
-                                    ${tag(sev, f.severity || 'INFO')}
+            `;
+
+            html += Object.entries(findingsByThread).map(([tid, items]) => `
+                <div class="lb-panel">
+                    <div class="lb-panel-hdr">
+                        <span class="lb-glyph">▸</span>${tid === 'process' ? 'Process-wide Indicators' : `Thread ${tid}`}
+                        <span class="lb-panel-badge">${items.length}</span>
+                    </div>
+                    <div class="lb-panel-body">
+                        ${items.map(f => {
+                            const sev = SEV_TO_TAG[f.severity] || 'info';
+                            const borderColor =
+                                sev === 'critical' ? 'rgba(248, 113, 113, 0.22)' :
+                                sev === 'medium'   ? 'rgba(250, 204, 21, 0.22)' :
+                                                     'var(--lb-border-hi)';
+                            return `
+                                <div style="border: 1px solid ${borderColor}; padding: 10px; margin-bottom: 8px;">
+                                    <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom: 6px;">
+                                        <span class="lb-strong" style="font-size: 13px;">${escapeHtml(f.type)}</span>
+                                        ${tag(sev, f.severity || 'INFO')}
+                                    </div>
+                                    ${f.description ? `<div class="lb-dim" style="font-size: 12px; margin-bottom: 6px;">${escapeHtml(f.description)}</div>` : ''}
+                                    ${f.details && Object.keys(f.details).length ? kvGrid(
+                                        Object.entries(f.details)
+                                            .filter(([k]) => k !== 'issue' && k !== 'condition')
+                                            .map(([k, v]) => [k.replace(/_/g, ' '), v]),
+                                        2
+                                    ) : ''}
                                 </div>
-                                ${f.description ? `<div class="lb-dim" style="font-size: 12px; margin-bottom: 6px;">${escapeHtml(f.description)}</div>` : ''}
-                                ${f.details && Object.keys(f.details).length ? kvGrid(
-                                    Object.entries(f.details)
-                                        .filter(([k]) => k !== 'issue' && k !== 'condition')
-                                        .map(([k, v]) => [k.replace(/_/g, ' '), v]),
-                                    2
-                                ) : ''}
-                            </div>
-                        `;
-                    }).join('')}
+                            `;
+                        }).join('')}
+                    </div>
                 </div>
-            </div>
-        `).join('');
+            `).join('');
+        });
 
         ctx.element.innerHTML = html;
     },

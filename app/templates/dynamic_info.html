@@ -42,6 +42,17 @@
                 <div class="lb-hash-value lb-mono lb-dim">{{ info.path }}</div>
             </div>
         {% endif %}
+        {% set meta = analysis_results.analysis_metadata or {} %}
+        {% if meta.process_tree and meta.process_tree|length > 1 %}
+            <div class="lb-hash-row">
+                <div class="lb-hash-label">Process Tree</div>
+                <div class="lb-hash-value lb-mono lb-dim">
+                    {% for p in meta.process_tree %}
+                        <div>{{ '├─ ' if not p.is_root else '' }}{{ p.name }} <span class="lb-muted">(PID {{ p.pid }}{% if p.is_root %}, root{% else %}, child of {{ p.ppid }}{% endif %})</span></div>
+                    {% endfor %}
+                </div>
+            </div>
+        {% endif %}
     </div>
 </div>
 

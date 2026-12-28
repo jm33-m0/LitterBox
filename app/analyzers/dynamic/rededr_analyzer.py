@@ -1,9 +1,28 @@
 import subprocess
 import json
+import os
 import threading
 import logging
 import traceback
+import urllib.request
 from .base import DynamicAnalyzer
+
+# Ultra-noisy Windows service hosts that should NOT be added to RedEdr's
+# name-based --trace filter (doing so would match dozens of unrelated OS
+# processes and flood stdout). Child PIDs with these names are still scanned
+# cleanly by all PID-targeted memory scanners (YARA, PE-Sieve, Moneta,
+# Patriot, HSB).
+_NOISY_SYSTEM_PROCESSES = frozenset({
+    'svchost.exe',
+    'conhost.exe',
+    'csrss.exe',
+    'services.exe',
+    'lsass.exe',
+    'dwm.exe',
+    'smss.exe',
+    'wininit.exe',
+    'fontdrvhost.exe',
+})
 
 
 # Microsoft-Windows-Kernel-Audit-API-Calls — the task name in the JSON is just
@@ -320,6 +339,8 @@ class RedEdrAnalyzer(DynamicAnalyzer):
         self.tool_process = None
         self.tool_path = None
         self.target_name = None
+        self._traced_names = []
+        self._added_extra_targets = False
         self.results = {}
         self.collected_output = []
         self._output_lock = threading.Lock()
@@ -403,6 +424,8 @@ class RedEdrAnalyzer(DynamicAnalyzer):
         """Start the RedEdr tool in monitoring mode"""
         try:
             self.target_name = target_name
+            self._traced_names = [target_name] if target_name else []
+            self._added_extra_targets = False
             tool_config = self.config['analysis']['dynamic']['rededr']
             self.tool_path = tool_config['tool_path']
             command = tool_config['command'].format(
@@ -435,11 +458,85 @@ class RedEdrAnalyzer(DynamicAnalyzer):
             }
             return False
             
+    def add_trace_target(self, process_name, web_port=8081):
+        """Best-effort add a child process image name to RedEdr's live trace
+        list via its local --web API (`POST /api/trace/start`).
+
+        Skips ultra-noisy OS host processes (e.g. svchost.exe, conhost.exe) so
+        a single child spawn cannot flood RedEdr's stdout with unrelated system
+        noise. Never raises — failures are logged at debug level.
+        """
+        if not process_name:
+            return False
+        basename = str(process_name).replace('/', '\\').rsplit('\\', 1)[-1].strip()
+        if not basename:
+            return False
+        lowered = basename.lower()
+        if lowered in _NOISY_SYSTEM_PROCESSES:
+            return False
+        if any(t.lower() == lowered for t in self._traced_names):
+            return False
+        if self.tool_process is None or self.tool_process.poll() is not None:
+            return False
+
+        updated = list(self._traced_names) + [basename]
+        payload = json.dumps({'trace': updated}).encode('utf-8')
+        req = urllib.request.Request(
+            f'http://127.0.0.1:{web_port}/api/trace/start',
+            data=payload,
+            headers={'Content-Type': 'application/json'},
+            method='POST',
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                if 200 <= getattr(resp, 'status', 200) < 300:
+                    self._traced_names = updated
+                    self._added_extra_targets = True
+                    self.logger.debug(
+                        f"Added child target {basename!r} to RedEdr trace list: {updated}"
+                    )
+                    return True
+        except Exception as e:
+            self.logger.debug(f"Could not add child target {basename!r} to RedEdr: {e}")
+        return False
+
+    @staticmethod
+    def _event_matches_tracked_pids(event, tracked_pids):
+        """True if an event belongs to our tracked process tree, is a meta
+        event, or is a Defender / Antimalware event."""
+        event_type = _as_str(event.get('type'))
+        if event_type == 'meta':
+            return True
+        provider = event.get('etw_provider_name', '')
+        if provider == 'Microsoft-Antimalware-Engine':
+            return True
+        if _as_str(event.get('etw_process')).lower() == 'msmpeng.exe':
+            return True
+
+        pid_fields = (
+            'pid', 'etw_pid', 'processid', 'parentprocessid', 'ppid',
+            'callingprocessid', 'targetprocessid', 'krn_pid',
+        )
+        saw_pid = False
+        for key in pid_fields:
+            val = event.get(key)
+            if val is None or val == '':
+                continue
+            try:
+                pid_int = int(val)
+            except (ValueError, TypeError):
+                continue
+            saw_pid = True
+            if pid_int in tracked_pids:
+                return True
+        # Keep events without any PID field (e.g. startup/meta annotations).
+        return not saw_pid
+
     def analyze(self, pid):
         """Not used for RedEdr"""
         pass
     
-    def _parse_output(self, output):
+    def _parse_output(self, output, tracked_pids=None):
         """Parse RedEdr JSON output into structured data"""
         findings = {
             'events': [],
@@ -502,6 +599,8 @@ class RedEdrAnalyzer(DynamicAnalyzer):
                     try:
                         event = json.loads(line)
                     except json.JSONDecodeError:
+                        continue
+                    if tracked_pids is not None and not self._event_matches_tracked_pids(event, tracked_pids):
                         continue
                     
                     event_type = _as_str(event.get('type'))
@@ -756,7 +855,7 @@ class RedEdrAnalyzer(DynamicAnalyzer):
 
         return findings
 
-    def get_results(self):
+    def get_results(self, tracked_pids=None):
         """
         Get all collected events and analysis results from RedEdr.
         Returns a structured dictionary containing process information, events, and statistics.
@@ -810,7 +909,15 @@ class RedEdrAnalyzer(DynamicAnalyzer):
                 }
             }
 
-            parsed_data = self._parse_output(output_text)
+            # Only filter by tracked_pids when extra child image names were
+            # dynamically added to RedEdr (preventing noise from unrelated
+            # processes sharing a child's image name, e.g. another cmd.exe).
+            effective_pids = (
+                set(tracked_pids)
+                if tracked_pids and self._added_extra_targets
+                else None
+            )
+            parsed_data = self._parse_output(output_text, tracked_pids=effective_pids)
             
             # If parsing failed, return the default structure
             if parsed_data is None:

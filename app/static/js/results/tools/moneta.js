@@ -1,5 +1,5 @@
 // app/static/js/results/tools/moneta.js
-import { errorPanel, cleanState, statRow, panel, kvGrid, codeBlock, escapeHtml } from './_shared.js';
+import { errorPanel, cleanState, statRow, panel, kvGrid, codeBlock, tag, escapeHtml } from './_shared.js';
 
 export default {
     id: 'moneta',
@@ -12,6 +12,7 @@ export default {
         }
 
         const f = results.findings || {};
+        const perProcess = Array.isArray(results.per_process) ? results.per_process : [];
         const suspiciousMetrics = [
             f.total_private_rx, f.total_private_rwx, f.total_modified_code,
             f.total_inconsistent_x, f.total_heap_executable, f.total_modified_pe_header,
@@ -28,6 +29,30 @@ export default {
                 ['Architecture', f.process_info.arch],
                 ['Path',         f.process_info.path],
             ], 2), f.scan_duration ? `${f.scan_duration.toFixed(2)}s` : null);
+        }
+
+        if (perProcess.length > 1) {
+            html += panel('Scanned Processes', `
+                <table class="lb-table">
+                    <thead><tr><th>Process</th><th>PID</th><th>Role</th><th>Anomalies</th></tr></thead>
+                    <tbody>
+                        ${perProcess.map(p => {
+                            const pf = p.findings || {};
+                            const count = (pf.total_private_rwx || 0) + (pf.total_private_rx || 0)
+                                + (pf.total_modified_code || 0) + (pf.total_heap_executable || 0)
+                                + (pf.total_modified_pe_header || 0) + (pf.total_inconsistent_x || 0)
+                                + (pf.total_missing_peb || 0) + (pf.total_mismatching_peb || 0)
+                                + (pf.total_threads_non_image || 0);
+                            return `<tr>
+                                <td class="lb-mono">${escapeHtml(p.process_name || 'Unknown')}</td>
+                                <td class="lb-mono">${escapeHtml(String(p.pid ?? '—'))}</td>
+                                <td>${tag(p.is_root ? 'muted' : 'info', p.is_root ? 'ROOT' : 'CHILD')}</td>
+                                <td>${tag(count > 0 ? 'critical' : 'clean', String(count))}</td>
+                            </tr>`;
+                        }).join('')}
+                    </tbody>
+                </table>
+            `, `${perProcess.length} processes`);
         }
 
         html += statRow([

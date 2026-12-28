@@ -67,6 +67,7 @@ export default {
                         <span class="lb-glyph">▸</span>
                         <span class="lb-mono" style="color: ${sev === 'critical' ? 'var(--lb-accent)' : 'var(--lb-sev-medium)'};">#${i + 1} ${escapeHtml(match.rule)}</span>
                         <span style="margin-left: auto; display: flex; gap: 6px;">
+                            ${match.pid != null ? tag(match.is_root === false ? 'info' : 'muted', `${match.process_name ? match.process_name + ' · ' : ''}PID ${match.pid}`) : ''}
                             ${tag(sev, `Sev ${severity}`)}
                             ${strings.length ? `<span class="lb-tag muted">${strings.length} strings</span>` : ''}
                         </span>

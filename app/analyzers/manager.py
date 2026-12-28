@@ -5,7 +5,7 @@ import subprocess
 import time
 import psutil
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Dict, Type, Optional, Tuple
+from typing import Dict, List, Type, Optional, Tuple
 from abc import ABC, abstractmethod
 
 # Import analyzers
@@ -18,6 +18,8 @@ from .dynamic.moneta_analyzer import MonetaAnalyzer
 from .dynamic.patriot_analyzer import PatriotAnalyzer
 from .dynamic.hsb_analyzer import HSBAnalyzer
 from .dynamic.rededr_analyzer import RedEdrAnalyzer
+from .dynamic.process_tree import ProcessTreeTracker, TrackedProcess
+from .dynamic.result_merger import merge_tool_results
 
 
 class BaseAnalyzer(ABC):
@@ -148,21 +150,34 @@ class AnalysisManager:
 
         return results
 
+    def _instantiate_for_run(self, analyzer: BaseAnalyzer) -> BaseAnalyzer:
+        """Return a fresh analyzer instance for one (tool, target) scan so
+        concurrent multi-PID scans never clobber shared `self.pid` /
+        `self.results` state on the long-lived manager instances."""
+        cls = type(analyzer)
+        if cls in self.DYNAMIC_ANALYZERS.values() or cls in self.STATIC_ANALYZERS.values():
+            try:
+                return cls(self.config)
+            except Exception:
+                return analyzer
+        return analyzer
+
     def _run_one(self, name: str, analyzer: BaseAnalyzer, target) -> dict:
         """Run one analyzer, catching exceptions so a single failure
         doesn't take down the rest of the batch. Logs start + completion
         with per-tool wall time so the operator can see progress in the
         debug log."""
-        self.logger.debug(f"Running {name}")
+        self.logger.debug(f"Running {name} on target {target}")
         t0 = time.monotonic()
+        instance = self._instantiate_for_run(analyzer)
         try:
-            analyzer.analyze(target)
-            result = analyzer.get_results()
+            instance.analyze(target)
+            result = instance.get_results()
         except Exception as e:
-            self.logger.error(f"Error in {name}: {str(e)}")
+            self.logger.error(f"Error in {name} (target {target}): {str(e)}")
             result = {'status': 'error', 'error': str(e)}
         elapsed = time.monotonic() - t0
-        self.logger.debug(f"{name} finished in {elapsed:.2f}s")
+        self.logger.debug(f"{name} (target {target}) finished in {elapsed:.2f}s")
         return result
 
     def _run_in_parallel(self, analyzers: Dict[str, BaseAnalyzer], target) -> dict:
@@ -222,8 +237,102 @@ class AnalysisManager:
         self.logger.debug(f"Static analysis completed in {time.time() - start_time:.2f} seconds")
         return results
 
-    def run_dynamic_analysis(self, target, is_pid: bool = False, cmd_args: list = None) -> dict:
-        self.logger.debug(f"Starting dynamic analysis - Target: {target}, is_pid: {is_pid}, args: {cmd_args}")
+    def _scan_pids(
+        self,
+        analyzers: Dict[str, BaseAnalyzer],
+        proc_records: List[TrackedProcess],
+        pid_results_store: Dict[int, Tuple[dict, Dict[str, dict]]],
+        include_serial: bool = True,
+    ) -> None:
+        """Run `analyzers` across every live process in `proc_records`,
+        updating `pid_results_store[pid] = (proc_dict, {tool: result})`.
+
+        For each PID:
+          - Parallel-safe scanners (`yara`, `pe_sieve`, `moneta`, `patriot`)
+            run concurrently.
+          - Serial scanners (`hsb`) run after the parallel batch when
+            `include_serial=True`.
+          - If a later rescan fails because the PID exited mid-scan, any
+            earlier `completed` snapshot for that `(pid, tool)` is preserved;
+            otherwise the newer `completed` snapshot replaces the older one so
+            counters are never double-counted.
+        """
+        if not analyzers or not proc_records:
+            return
+
+        parallel = {n: a for n, a in analyzers.items() if n not in self._SERIAL_DYNAMIC_ANALYZERS}
+        serial = (
+            {n: a for n, a in analyzers.items() if n in self._SERIAL_DYNAMIC_ANALYZERS}
+            if include_serial
+            else {}
+        )
+
+        for rec in proc_records:
+            pid = rec.pid
+            proc_dict = rec.to_dict()
+            if not self._validate_dynamic_target(pid):
+                self.logger.debug(f"Skipping scan for PID {pid} ({rec.name}): already exited")
+                continue
+
+            self.logger.debug(
+                f"Scanning {'root' if rec.is_root else 'child'} process "
+                f"{rec.name} (PID {pid}) — parallel={list(parallel)}, serial={list(serial)}"
+            )
+            new_tool_results: Dict[str, dict] = {}
+            if parallel:
+                new_tool_results.update(self._run_in_parallel(parallel, pid))
+            for name, analyzer in serial.items():
+                if not self._validate_dynamic_target(pid):
+                    self.logger.debug(f"PID {pid} exited before serial analyzer {name}")
+                    break
+                new_tool_results[name] = self._run_one(name, analyzer, pid)
+
+            existing_proc, existing_tools = pid_results_store.get(pid, (proc_dict, {}))
+            merged_tools = dict(existing_tools)
+            for tool_name, tool_res in new_tool_results.items():
+                prev = merged_tools.get(tool_name)
+                if (
+                    prev is not None
+                    and prev.get('status') == 'completed'
+                    and tool_res.get('status') != 'completed'
+                ):
+                    # Preserve earlier clean snapshot if process died mid-rescan.
+                    continue
+                merged_tools[tool_name] = tool_res
+            pid_results_store[pid] = (proc_dict, merged_tools)
+
+    def _merge_pid_results(
+        self,
+        analyzers: Dict[str, BaseAnalyzer],
+        pid_results_store: Dict[int, Tuple[dict, Dict[str, dict]]],
+        tracker: ProcessTreeTracker,
+    ) -> dict:
+        """Aggregate per-PID scanner results into top-level per-tool dicts."""
+        ordered_pids = [p['pid'] for p in tracker.snapshot() if p['pid'] in pid_results_store]
+        for pid in pid_results_store:
+            if pid not in ordered_pids:
+                ordered_pids.append(pid)
+
+        merged: Dict[str, dict] = {}
+        for tool_name in analyzers:
+            entries = []
+            for pid in ordered_pids:
+                proc_dict, tool_map = pid_results_store[pid]
+                if tool_name in tool_map:
+                    entries.append((proc_dict, tool_map[tool_name]))
+            merged[tool_name] = merge_tool_results(tool_name, entries)
+        return merged
+
+    def run_dynamic_analysis(
+        self,
+        target,
+        is_pid: bool = False,
+        cmd_args: list = None,
+    ) -> dict:
+        self.logger.debug(
+            f"Starting dynamic analysis - Target: {target}, is_pid: {is_pid}, "
+            f"args: {cmd_args}"
+        )
         start_time = time.time()
         
         try:
@@ -237,57 +346,128 @@ class AnalysisManager:
             return self._create_error_result(start_time, str(e), cmd_args)
 
     def _run_pid_analysis(self, target: str, start_time: float) -> dict:
-        """Handle PID-based analysis"""
+        """Handle PID-based analysis across the target PID and its children."""
         try:
             process, pid = self._validate_process(target, True)
-            results = self._run_analyzers(self.dynamic_analyzers, pid, 'dynamic')
-            results['analysis_metadata'] = self._create_metadata(start_time, cmd_args=[])
+            proc_cfg = self.config.get('analysis', {}).get('process', {})
+            max_children = int(proc_cfg.get('max_child_processes', 16))
+            tracker = ProcessTreeTracker(pid, max_children=max_children, logger=self.logger)
+            tracker.refresh()
+
+            regular_analyzers = {k: v for k, v in self.dynamic_analyzers.items() if k != 'rededr'}
+            pid_results_store: Dict[int, Tuple[dict, Dict[str, dict]]] = {}
+            live = tracker.live_processes()
+            if not live:
+                return self._create_error_result(start_time, 'Process does not exist or is not running')
+
+            self._scan_pids(regular_analyzers, live, pid_results_store, include_serial=True)
+            results = self._merge_pid_results(regular_analyzers, pid_results_store, tracker)
+            if 'rededr' in self.dynamic_analyzers:
+                results['rededr'] = {}
+
+            scanned_pids = [
+                {
+                    'pid': pid_results_store[p][0]['pid'],
+                    'ppid': pid_results_store[p][0]['ppid'],
+                    'name': pid_results_store[p][0]['name'],
+                    'is_root': pid_results_store[p][0]['is_root'],
+                }
+                for p in pid_results_store
+            ]
+            results['analysis_metadata'] = self._create_metadata(
+                start_time,
+                cmd_args=[],
+                root_pid=pid,
+                scanned_pids=scanned_pids,
+                process_tree=tracker.snapshot(),
+            )
             return results
         except Exception as e:
             return self._create_error_result(start_time, str(e))
 
-    def _run_file_analysis(self, target: str, cmd_args: list, start_time: float) -> dict:
-        """Handle file-based analysis with RedEdr integration.
+    def _run_file_analysis(
+        self,
+        target: str,
+        cmd_args: list,
+        start_time: float,
+    ) -> dict:
+        """Handle file-based analysis with RedEdr and full process-tree
+        (parent + children) scanning.
 
-        RedEdr cleanup is in `finally` so an orphaned RedEdr can never outlive
-        a crashed/early-terminated payload. Whatever telemetry RedEdr managed
-        to collect is also attached to the response on failure paths, so the
-        user sees partial events instead of nothing.
+        Both RedEdr cleanup and full process-tree termination run in `finally`
+        so neither an orphaned RedEdr nor orphaned child processes can outlive
+        a crashed/early-terminated payload.
         """
         results = {}
         process = None
         rededr = None
+        tracker: Optional[ProcessTreeTracker] = None
         response = None
+
+        proc_cfg = self.config.get('analysis', {}).get('process', {})
+        max_children = int(proc_cfg.get('max_child_processes', 16))
 
         try:
             # 1. Start RedEdr if enabled
             rededr = self._initialize_rededr(target, results)
 
-            # 2. Validate and start process
+            # 2. Spawn process, track full tree, and wait init_wait_time
             try:
-                process, pid = self._validate_process(target, False, cmd_args)
+                process, pid, tracker = self._create_new_process(
+                    target, cmd_args, max_children=max_children, rededr=rededr
+                )
             except Exception as e:
                 response = self._handle_process_startup_error(e, start_time, cmd_args)
                 return response
 
-            # 3. Run regular analyzers (excluding RedEdr)
-            regular_analyzers = {k: v for k, v in self.dynamic_analyzers.items() if k != 'rededr'}
-            other_results = self._run_analyzers(regular_analyzers, pid, 'dynamic')
-            results.update(other_results)
+            root_exited_early = not tracker.root_alive()
+            if root_exited_early:
+                self.logger.info(
+                    f"Root PID {pid} exited during init while child process(es) "
+                    f"{tracker.live_pids(include_root=False)} remain active; continuing analysis"
+                )
 
-            # 4. Capture process output
-            results['process_output'] = self._capture_process_output(process)
+            regular_analyzers = {k: v for k, v in self.dynamic_analyzers.items() if k != 'rededr'}
+            pid_results_store: Dict[int, Tuple[dict, Dict[str, dict]]] = {}
+
+            # 3. Scan all live PIDs in the tracked process tree (root + children)
+            if regular_analyzers:
+                tracker.refresh()
+                self._sync_rededr_children(rededr, tracker)
+                self._scan_pids(
+                    regular_analyzers,
+                    tracker.live_processes(),
+                    pid_results_store,
+                    include_serial=True,
+                )
+                results.update(self._merge_pid_results(regular_analyzers, pid_results_store, tracker))
+
+            # 4. Terminate the process tree and capture root stdout/stderr
+            results['process_output'] = self._capture_process_output(process, tracker=tracker)
 
             # 5. Get RedEdr results — cleanup is unconditional, in finally.
             if rededr:
                 self.logger.debug("Getting RedEdr events")
-                results['rededr'] = rededr.get_results()
+                results['rededr'] = rededr.get_results(tracked_pids=tracker.all_pids())
 
+            scanned_pids = [
+                {
+                    'pid': pid_results_store[p][0]['pid'],
+                    'ppid': pid_results_store[p][0]['ppid'],
+                    'name': pid_results_store[p][0]['name'],
+                    'is_root': pid_results_store[p][0]['is_root'],
+                }
+                for p in pid_results_store
+            ]
             results['analysis_metadata'] = self._create_metadata(
                 start_time,
                 early_termination=False,
                 analysis_started=True,
-                cmd_args=cmd_args or []
+                cmd_args=cmd_args or [],
+                root_pid=pid,
+                root_exited_early=root_exited_early,
+                scanned_pids=scanned_pids,
+                process_tree=tracker.snapshot(),
             )
             response = results
             return response
@@ -297,23 +477,40 @@ class AnalysisManager:
             return response
 
         finally:
+            # Always terminate any surviving processes in the tracked tree so
+            # orphaned children never outlive an error or early return.
+            if tracker is not None:
+                try:
+                    tracker.terminate_all()
+                except Exception as e:
+                    self.logger.error(f"Error during process-tree cleanup: {e}")
+            elif process is not None:
+                try:
+                    self._cleanup_process(process, False)
+                except Exception as e:
+                    self.logger.error(f"Error during fallback process cleanup: {e}")
+
             # Always tear down RedEdr — even on early return / exception —
             # so a crashed payload never leaves an orphaned RedEdr process.
-            # Cleanup is idempotent, so calling it after the happy-path
-            # get_results() is safe.
             if rededr is not None:
-                # Attach partial RedEdr telemetry to the response on failure
-                # paths (early termination, generic exception). The happy
-                # path already populated results['rededr'] in step 5.
                 if isinstance(response, dict) and 'rededr' not in response:
                     try:
-                        response['rededr'] = rededr.get_results()
+                        tracked = tracker.all_pids() if tracker is not None else None
+                        response['rededr'] = rededr.get_results(tracked_pids=tracked)
                     except Exception as e:
                         self.logger.error(f"Failed to capture partial RedEdr telemetry: {e}")
                 try:
                     self._cleanup_rededr(rededr)
                 except Exception as e:
                     self.logger.error(f"Error during RedEdr cleanup: {e}")
+
+    def _sync_rededr_children(self, rededr, tracker: ProcessTreeTracker) -> None:
+        """Best-effort register all discovered child image names with RedEdr."""
+        if rededr is None or not hasattr(rededr, 'add_trace_target'):
+            return
+        for rec in tracker.live_processes(include_root=False):
+            if rec.name:
+                rededr.add_trace_target(rec.name)
 
     def _initialize_rededr(self, target: str, results: dict):
         """Initialize RedEdr if enabled.
@@ -388,30 +585,47 @@ class AnalysisManager:
         except Exception as e:
             self.logger.error(f"Error cleaning up RedEdr: {e}")
 
-    def _capture_process_output(self, process) -> dict:
-        """Capture output from process"""
+    def _capture_process_output(self, process, tracker: Optional[ProcessTreeTracker] = None) -> dict:
+        """Terminate any still-running process tree and capture root output."""
         if not process:
             return {'had_output': False, 'error': 'No process to capture output from'}
-            
+
         self.logger.debug("Capturing process output")
+        # Terminate surviving descendants before draining stdout/stderr so
+        # children that inherited pipe handles cannot block communicate().
+        if tracker is not None and tracker.any_alive():
+            self.logger.debug("Stopping tracked process tree before draining output")
+            tracker.terminate_all()
+            killed = True
+        else:
+            killed = False
+
         try:
-            stdout, stderr = process.communicate(timeout=1)
-            return {
+            stdout, stderr = process.communicate(timeout=5 if killed else 1)
+            out = {
                 'stdout': stdout.strip() if stdout else '',
                 'stderr': stderr.strip() if stderr else '',
-                'had_output': bool(stdout.strip() or stderr.strip()),
-                'output_truncated': False
-            }
-        except subprocess.TimeoutExpired:
-            self.logger.debug("Output capture timed out; killing the process")
-            self._cleanup_process(process, False)
-            stdout, stderr = process.communicate()
-            return {
-                'stdout': stdout.strip() if stdout else '',
-                'stderr': stderr.strip() if stderr else '',
-                'had_output': bool(stdout.strip() or stderr.strip()),
+                'had_output': bool((stdout or '').strip() or (stderr or '').strip()),
                 'output_truncated': False,
-                'note': 'Process killed after timeout'
+            }
+            if killed:
+                out['note'] = 'Process tree terminated after execution window'
+            return out
+        except subprocess.TimeoutExpired:
+            self.logger.debug("Output capture timed out; force killing process tree")
+            if tracker is not None:
+                tracker.terminate_all(timeout=1.0)
+            self._cleanup_process(process, False)
+            try:
+                stdout, stderr = process.communicate(timeout=2)
+            except subprocess.TimeoutExpired:
+                stdout, stderr = '', ''
+            return {
+                'stdout': stdout.strip() if stdout else '',
+                'stderr': stderr.strip() if stderr else '',
+                'had_output': bool((stdout or '').strip() or (stderr or '').strip()),
+                'output_truncated': False,
+                'note': 'Process killed after timeout',
             }
         except Exception as e:
             self.logger.error(f"Error capturing process output: {e}")
@@ -464,7 +678,8 @@ class AnalysisManager:
         if is_pid:
             return self._validate_existing_pid(target)
         else:
-            return self._create_new_process(target, cmd_args)
+            process, pid, _ = self._create_new_process(target, cmd_args)
+            return process, pid
 
     def _validate_existing_pid(self, target: str) -> Tuple[psutil.Process, int]:
         """Validate existing PID"""
@@ -480,7 +695,13 @@ class AnalysisManager:
             self.logger.error(f"Invalid or non-existent PID {target}: {e}")
             raise Exception(f"Invalid or non-existent PID: {e}")
 
-    def _create_new_process(self, target: str, cmd_args: list) -> Tuple[subprocess.Popen, int]:
+    def _create_new_process(
+        self,
+        target: str,
+        cmd_args: list,
+        max_children: int = 16,
+        rededr=None,
+    ) -> Tuple[subprocess.Popen, int, ProcessTreeTracker]:
         """Create and validate new process. DLL targets are wrapped with
         rundll32.exe — Windows can't directly Popen a .dll, and the
         operator's first cmd_arg is treated as the exported entry point
@@ -504,59 +725,101 @@ class AnalysisManager:
                 command.extend(cmd_args)
             self.logger.debug(f"Starting new process: {command}")
         
-        startupinfo = subprocess.STARTUPINFO()
-        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        startupinfo.wShowWindow = subprocess.SW_HIDE
+        popen_kwargs = {
+            'stdout': subprocess.PIPE,
+            'stderr': subprocess.PIPE,
+            'bufsize': 1,
+            'text': True,
+        }
+        if hasattr(subprocess, 'STARTUPINFO'):
+            startupinfo = subprocess.STARTUPINFO()
+            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startupinfo.wShowWindow = subprocess.SW_HIDE
+            popen_kwargs['startupinfo'] = startupinfo
 
         try:
-            process = subprocess.Popen(
-                command,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                startupinfo=startupinfo,
-                bufsize=1,
-                text=True,
-            )
+            spawn_wall_time = time.time()
+            process = subprocess.Popen(command, **popen_kwargs)
             pid = process.pid
             self.logger.debug(f"Process started with PID: {pid}")
 
-            self._wait_for_process_initialization(process, pid, command)
-            return process, pid
+            tracker = ProcessTreeTracker(
+                pid,
+                root_create_time=spawn_wall_time,
+                max_children=max_children,
+                logger=self.logger,
+            )
+            self._wait_for_process_initialization(process, pid, command, tracker, rededr=rededr)
+            return process, pid, tracker
             
         except Exception as e:
             raise Exception(f"Failed to start process: {str(e)}")
 
-    def _wait_for_process_initialization(self, process: subprocess.Popen, pid: int, command: list):
-        """Wait for process to initialize and validate it's still running"""
+    def _wait_for_process_initialization(
+        self,
+        process: subprocess.Popen,
+        pid: int,
+        command: list,
+        tracker: ProcessTreeTracker,
+        rededr=None,
+    ):
+        """Wait for the process tree to initialize and validate that at least
+        one process (root OR any spawned child) remains running.
+
+        Fork-and-exit / daemonizing / sacrificial-process loaders often spawn a
+        child and exit the root PID within the first second; we only treat the
+        run as `early_termination` if the *entire* tracked tree terminates.
+        """
         try:
-            ps_process = psutil.Process(pid)
-            if not ps_process.is_running():
-                raise Exception(f"Process {pid} terminated immediately")
-            
-            init_wait = self.config.get('analysis', {}).get('process', {}).get('init_wait_time', 5)
-            self.logger.debug(f"Waiting {init_wait} seconds for process initialization")
-            
+            init_wait = float(self.config.get('analysis', {}).get('process', {}).get('init_wait_time', 5))
+            self.logger.debug(f"Waiting {init_wait} seconds for process-tree initialization")
+
+            new_children = tracker.refresh()
+            for child in new_children:
+                if rededr is not None and hasattr(rededr, 'add_trace_target'):
+                    rededr.add_trace_target(child.name)
+
+            if not tracker.any_alive():
+                cmd_str = ' '.join(command)
+                raise Exception(
+                    f"Process terminated after 0.0 seconds (Command: {cmd_str})"
+                )
+
             wait_interval = 0.1
-            elapsed = 0
-            while elapsed < init_wait:
-                time.sleep(wait_interval)
-                elapsed += wait_interval
-                
-                if not ps_process.is_running():
+            start_mono = time.monotonic()
+            while True:
+                elapsed = time.monotonic() - start_mono
+                if elapsed >= init_wait:
+                    break
+                time.sleep(min(wait_interval, init_wait - elapsed))
+                new_children = tracker.refresh()
+                for child in new_children:
+                    if rededr is not None and hasattr(rededr, 'add_trace_target'):
+                        rededr.add_trace_target(child.name)
+
+                if not tracker.any_alive():
+                    elapsed = time.monotonic() - start_mono
                     cmd_str = ' '.join(command)
-                    raise Exception(f"Process terminated after {elapsed:.1f} seconds (Command: {cmd_str})")
-            
-            if not ps_process.is_running():
-                raise Exception("Process terminated during initialization")
-                
-        except psutil.NoSuchProcess:
-            cmd_str = ' '.join(command)
-            raise Exception(f"Process {pid} terminated immediately after start (Command: {cmd_str})")
+                    raise Exception(
+                        f"Process terminated after {elapsed:.1f} seconds (Command: {cmd_str})"
+                    )
+
+            tracker.refresh()
+            if not tracker.any_alive():
+                cmd_str = ' '.join(command)
+                raise Exception(
+                    f"Process terminated after {init_wait:.1f} seconds (Command: {cmd_str})"
+                )
+
         except Exception as e:
+            try:
+                tracker.terminate_all()
+            except Exception:
+                pass
             if process:
                 try:
                     process.kill()
-                except:
+                except Exception:
                     pass
             raise e
 

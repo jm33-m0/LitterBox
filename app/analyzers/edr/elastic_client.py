@@ -201,6 +201,22 @@ class ElasticClient:
                         "value": f"*{file_name}*",
                         "case_insensitive": True,
                     }}},
+                    # Child processes spawned by our payload carry the payload
+                    # identity under process.parent.* — include them so
+                    # behavior rules firing on child processes (cmd.exe,
+                    # powershell.exe, hollowed hosts, etc.) are not dropped.
+                    {"term": {"process.parent.name": {
+                        "value": file_name,
+                        "case_insensitive": True,
+                    }}},
+                    {"wildcard": {"process.parent.executable": {
+                        "value": f"*{file_name}",
+                        "case_insensitive": True,
+                    }}},
+                    {"wildcard": {"process.parent.command_line": {
+                        "value": f"*{file_name}*",
+                        "case_insensitive": True,
+                    }}},
                 ],
             }})
 

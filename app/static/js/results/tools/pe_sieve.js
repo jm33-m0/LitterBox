@@ -1,5 +1,5 @@
 // app/static/js/results/tools/pe_sieve.js
-import { errorPanel, cleanState, statRow, panel, codeBlock, escapeHtml } from './_shared.js';
+import { errorPanel, cleanState, statRow, panel, codeBlock, tag, escapeHtml } from './_shared.js';
 
 export default {
     id: 'pe_sieve',
@@ -12,6 +12,7 @@ export default {
         }
 
         const f = results.findings || {};
+        const perProcess = Array.isArray(results.per_process) ? results.per_process : [];
         const isClean = (f.total_suspicious || 0) === 0;
 
         let html = statRow([
@@ -19,6 +20,25 @@ export default {
             { label: 'Total Scanned', value: f.total_scanned || 0,             severity: 'info' },
             { label: 'Modifications', value: f.total_suspicious || 0,          severity: isClean ? 'info' : 'critical' },
         ]);
+
+        if (perProcess.length > 1) {
+            html += panel('Scanned Processes', `
+                <table class="lb-table">
+                    <thead><tr><th>Process</th><th>PID</th><th>Role</th><th>Suspicious</th></tr></thead>
+                    <tbody>
+                        ${perProcess.map(p => {
+                            const susp = p.findings?.total_suspicious || 0;
+                            return `<tr>
+                                <td class="lb-mono">${escapeHtml(p.process_name || 'Unknown')}</td>
+                                <td class="lb-mono">${escapeHtml(String(p.pid ?? '—'))}</td>
+                                <td>${tag(p.is_root ? 'muted' : 'info', p.is_root ? 'ROOT' : 'CHILD')}</td>
+                                <td>${tag(susp > 0 ? 'critical' : 'clean', String(susp))}</td>
+                            </tr>`;
+                        }).join('')}
+                    </tbody>
+                </table>
+            `, `${perProcess.length} processes`);
+        }
 
         if (isClean) {
             html += cleanState('No memory modifications observed', 'PE-Sieve scan completed without findings.');
