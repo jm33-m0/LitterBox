@@ -13,6 +13,12 @@ from .exceptions import LitterBoxAPIError, LitterBoxError
 
 
 class AnalysisMixin:
+    # Default execution window headroom (seconds) added on top of exec_timeout
+    # when sizing the synchronous HTTP timeout for dynamic runs (covers RedEdr
+    # startup + multi-PID scanner passes).
+    _DEFAULT_DYNAMIC_EXEC_WINDOW = 60
+    _DYNAMIC_HTTP_OVERHEAD = 240
+
     def analyze_file(
         self,
         target: str,
@@ -20,10 +26,14 @@ class AnalysisMixin:
         cmd_args: Optional[List[str]] = None,
         wait_for_completion: bool = True,
         verify_file: bool = False,
+        exec_timeout: Optional[int] = None,
     ) -> Dict:
         """Run analysis on a file or PID. `target` is either a file MD5
         or a numeric PID (dynamic only)."""
         self._validate_analysis_type(analysis_type, ["static", "dynamic"])
+
+        if exec_timeout is not None and (isinstance(exec_timeout, bool) or not 0 <= int(exec_timeout) <= 1800):
+            raise ValueError(f"exec_timeout must be between 0 and 1800 seconds, got {exec_timeout}")
 
         # Pre-validate the PID for dynamic-on-pid analysis so the caller
         # gets a clean ValueError rather than a server-side 404.
@@ -47,10 +57,22 @@ class AnalysisMixin:
 
         params = {"wait": "1" if wait_for_completion else "0"}
         data = self._validate_command_args(cmd_args)
+        if exec_timeout is not None and analysis_type == "dynamic":
+            data["exec_timeout"] = int(exec_timeout)
+
+        req_kwargs = {"params": params, "json": data}
+        if analysis_type == "dynamic":
+            upload_timeout = self._file_exec_timeouts.get(target)
+            effective_window = (
+                int(exec_timeout)
+                if exec_timeout is not None
+                else (upload_timeout if upload_timeout is not None else self._DEFAULT_DYNAMIC_EXEC_WINDOW)
+            )
+            req_kwargs["timeout"] = max(self.timeout, effective_window + self._DYNAMIC_HTTP_OVERHEAD)
 
         response = self._make_request(
             "POST", f"/analyze/{analysis_type}/{target}",
-            params=params, json=data,
+            **req_kwargs,
         )
 
         result = response.json()

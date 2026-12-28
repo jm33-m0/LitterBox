@@ -32,6 +32,20 @@ def upload_page():
     )
 
 
+def _parse_upload_exec_timeout(form):
+    """Parse optional `exec_timeout` form field (seconds, 0..1800) at upload time."""
+    raw = form.get('exec_timeout')
+    if raw is None or str(raw).strip() == '':
+        return None, None
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None, 'exec_timeout must be an integer between 0 and 1800 seconds'
+    if value < 0 or value > 1800:
+        return None, 'exec_timeout must be between 0 and 1800 seconds'
+    return value, None
+
+
 @upload_bp.route('/upload', methods=['POST'])
 @error_handler
 def upload_file():
@@ -51,8 +65,15 @@ def upload_file():
         app.logger.debug(f"File type of '{file.filename}' is not allowed.")
         return jsonify({'error': 'File type not allowed'}), 400
 
-    app.logger.debug(f"File '{file.filename}' is allowed. Attempting to save.")
-    file_info = file_io.save_uploaded_file(file, app.config)
+    exec_timeout, timeout_err = _parse_upload_exec_timeout(request.form)
+    if timeout_err:
+        return jsonify({'error': timeout_err}), 400
+
+    app.logger.debug(
+        f"File '{file.filename}' is allowed. Attempting to save "
+        f"(exec_timeout={exec_timeout})."
+    )
+    file_info = file_io.save_uploaded_file(file, app.config, exec_timeout=exec_timeout)
     app.logger.debug(f"File '{file.filename}' uploaded and saved successfully.")
     return jsonify({
         'message': 'File uploaded successfully',

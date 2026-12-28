@@ -328,10 +328,11 @@ class AnalysisManager:
         target,
         is_pid: bool = False,
         cmd_args: list = None,
+        exec_timeout: Optional[int] = None,
     ) -> dict:
         self.logger.debug(
             f"Starting dynamic analysis - Target: {target}, is_pid: {is_pid}, "
-            f"args: {cmd_args}"
+            f"args: {cmd_args}, exec_timeout: {exec_timeout}"
         )
         start_time = time.time()
         
@@ -339,7 +340,9 @@ class AnalysisManager:
             if is_pid:
                 return self._run_pid_analysis(target, start_time)
             else:
-                return self._run_file_analysis(target, cmd_args, start_time)
+                return self._run_file_analysis(
+                    target, cmd_args, start_time, exec_timeout=exec_timeout
+                )
                 
         except Exception as e:
             self.logger.error(f"Error during dynamic analysis: {str(e)}", exc_info=True)
@@ -390,9 +393,10 @@ class AnalysisManager:
         target: str,
         cmd_args: list,
         start_time: float,
+        exec_timeout: Optional[int] = None,
     ) -> dict:
-        """Handle file-based analysis with RedEdr and full process-tree
-        (parent + children) scanning.
+        """Handle file-based analysis with RedEdr, execution window, and
+        full process-tree (parent + children) scanning.
 
         Both RedEdr cleanup and full process-tree termination run in `finally`
         so neither an orphaned RedEdr nor orphaned child processes can outlive
@@ -405,6 +409,13 @@ class AnalysisManager:
         response = None
 
         proc_cfg = self.config.get('analysis', {}).get('process', {})
+        execution_window = float(
+            exec_timeout if exec_timeout is not None else proc_cfg.get('execution_window', 0)
+        )
+        poll_interval = max(0.1, float(proc_cfg.get('poll_interval', 0.5)))
+        scan_on_init = bool(proc_cfg.get('scan_on_init', True))
+        scan_new_children = bool(proc_cfg.get('scan_new_children', True))
+        child_settle_time = max(0.0, float(proc_cfg.get('child_settle_time', 2.0)))
         max_children = int(proc_cfg.get('max_child_processes', 16))
 
         try:
@@ -412,6 +423,7 @@ class AnalysisManager:
             rededr = self._initialize_rededr(target, results)
 
             # 2. Spawn process, track full tree, and wait init_wait_time
+            spawn_mono = time.monotonic()
             try:
                 process, pid, tracker = self._create_new_process(
                     target, cmd_args, max_children=max_children, rededr=rededr
@@ -430,8 +442,9 @@ class AnalysisManager:
             regular_analyzers = {k: v for k, v in self.dynamic_analyzers.items() if k != 'rededr'}
             pid_results_store: Dict[int, Tuple[dict, Dict[str, dict]]] = {}
 
-            # 3. Scan all live PIDs in the tracked process tree (root + children)
-            if regular_analyzers:
+            # 3a. Optional baseline scan right after init_wait_time (catches
+            #     short-lived samples that exit before execution_window ends).
+            if scan_on_init and regular_analyzers:
                 tracker.refresh()
                 self._sync_rededr_children(rededr, tracker)
                 self._scan_pids(
@@ -440,6 +453,45 @@ class AnalysisManager:
                     pid_results_store,
                     include_serial=True,
                 )
+
+            # 3b. Hold process tree alive for the runtime validation window,
+            #     discovering new children (and optionally scanning settled
+            #     children before they exit). Exits early if the entire tree dies.
+            self._wait_for_execution_window(
+                tracker=tracker,
+                spawn_mono=spawn_mono,
+                execution_window=execution_window,
+                poll_interval=poll_interval,
+                rededr=rededr,
+                regular_analyzers=regular_analyzers,
+                pid_results_store=pid_results_store,
+                scan_new_children=scan_new_children,
+                child_settle_time=child_settle_time,
+                max_children=max_children,
+            )
+            actual_execution_time = round(time.monotonic() - spawn_mono, 2)
+
+            # 3c. Final post-validation scan across all currently live PIDs
+            #     (replaces per-PID snapshots with the richer post-validation
+            #     state while preserving earlier snapshots of exited children).
+            tracker.refresh()
+            self._sync_rededr_children(rededr, tracker)
+            final_live = tracker.live_processes()
+            if final_live and regular_analyzers:
+                need_final_scan = (
+                    execution_window > 0
+                    or not scan_on_init
+                    or any(rec.pid not in pid_results_store for rec in final_live)
+                )
+                if need_final_scan:
+                    self._scan_pids(
+                        regular_analyzers,
+                        final_live,
+                        pid_results_store,
+                        include_serial=True,
+                    )
+
+            if regular_analyzers:
                 results.update(self._merge_pid_results(regular_analyzers, pid_results_store, tracker))
 
             # 4. Terminate the process tree and capture root stdout/stderr
@@ -466,6 +518,8 @@ class AnalysisManager:
                 cmd_args=cmd_args or [],
                 root_pid=pid,
                 root_exited_early=root_exited_early,
+                execution_window=execution_window,
+                actual_execution_time=actual_execution_time,
                 scanned_pids=scanned_pids,
                 process_tree=tracker.snapshot(),
             )
@@ -511,6 +565,90 @@ class AnalysisManager:
         for rec in tracker.live_processes(include_root=False):
             if rec.name:
                 rededr.add_trace_target(rec.name)
+
+    def _wait_for_execution_window(
+        self,
+        tracker: ProcessTreeTracker,
+        spawn_mono: float,
+        execution_window: float,
+        poll_interval: float,
+        rededr,
+        regular_analyzers: Dict[str, BaseAnalyzer],
+        pid_results_store: Dict[int, Tuple[dict, Dict[str, dict]]],
+        scan_new_children: bool,
+        child_settle_time: float,
+        max_children: int,
+    ) -> None:
+        """Keep the process tree alive until `execution_window` elapses from
+        `spawn_mono` or the entire process tree exits naturally.
+
+        Continuously polls `tracker.refresh()`, notifies RedEdr of new child
+        names, and opportunistically scans settled child processes with the
+        parallel read-only scanners so transient children are captured even if
+        they exit before the window ends.
+        """
+        if execution_window <= 0:
+            return
+
+        deadline = spawn_mono + execution_window
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+
+        self.logger.debug(
+            f"Holding process tree alive for up to {remaining:.1f}s "
+            f"(execution_window={execution_window:.0f}s)"
+        )
+        # Track monotonic discovery time for newly observed children so we wait
+        # `child_settle_time` before scanning them.
+        child_first_seen: Dict[int, float] = {}
+        for rec in tracker.live_processes(include_root=False):
+            child_first_seen[rec.pid] = time.monotonic()
+
+        while time.monotonic() < deadline:
+            new_children = tracker.refresh()
+            now_mono = time.monotonic()
+
+            for child in new_children:
+                child_first_seen.setdefault(child.pid, now_mono)
+                if rededr is not None and hasattr(rededr, 'add_trace_target'):
+                    rededr.add_trace_target(child.name)
+
+            if not tracker.any_alive():
+                self.logger.debug(
+                    f"Entire process tree exited after {now_mono - spawn_mono:.1f}s; "
+                    f"ending execution window early"
+                )
+                return
+
+            if scan_new_children and regular_analyzers:
+                scanned_child_count = sum(
+                    1 for pid, (pinfo, _) in pid_results_store.items()
+                    if not pinfo.get('is_root')
+                )
+                if scanned_child_count < max_children:
+                    ready_children = []
+                    for rec in tracker.live_processes(include_root=False):
+                        if rec.pid in pid_results_store:
+                            continue
+                        seen_at = child_first_seen.setdefault(rec.pid, now_mono)
+                        if now_mono - seen_at >= child_settle_time:
+                            ready_children.append(rec)
+                            if scanned_child_count + len(ready_children) >= max_children:
+                                break
+                    if ready_children:
+                        # Parallel scanners only during mid-window to keep the
+                        # poll loop responsive; HSB runs in the final pass.
+                        self._scan_pids(
+                            regular_analyzers,
+                            ready_children,
+                            pid_results_store,
+                            include_serial=False,
+                        )
+
+            sleep_for = min(poll_interval, max(0.0, deadline - time.monotonic()))
+            if sleep_for > 0:
+                time.sleep(sleep_for)
 
     def _initialize_rededr(self, target: str, results: dict):
         """Initialize RedEdr if enabled.

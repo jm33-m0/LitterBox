@@ -120,6 +120,11 @@
                     <input type="text" id="allAnalysisArgs" placeholder="Enter arguments separated by spaces" class="lb-input lb-mono"/>
                     <p class="lb-muted" style="margin-top: 6px; font-size: 12px;">Shared across the dynamic + EDR runs. <span class="lb-strong">For DLL files</span> the first argument is the exported entry point (e.g. <span class="lb-mono">DllMain</span>).</p>
                 </div>
+                <div>
+                    <label for="allExecTimeout" class="lb-eyebrow" style="display: block; margin-bottom: 6px;">Execution Timeout (seconds, optional)</label>
+                    <input type="number" id="allExecTimeout" min="0" max="1800" step="1" placeholder="Default (0s dynamic / profile default EDR)" class="lb-input lb-mono"/>
+                    <p class="lb-muted" style="margin-top: 6px; font-size: 12px;">Optional runtime window (0–1800s) shared across dynamic + EDR runs. Leave blank for fast defaults.</p>
+                </div>
                 <button type="button" onclick="selectAnalysisType('all')" class="lb-mode-cta">
                     Run All
                     <svg width="12" height="12" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"/></svg>
@@ -163,6 +168,11 @@
                     <input type="text" id="analysisArgs" placeholder="Enter arguments separated by spaces" class="lb-input lb-mono"/>
                     <p class="lb-muted" style="margin-top: 6px; font-size: 12px;">Arguments passed to the payload at execution time. <span class="lb-strong">For DLL files</span> the first argument is the exported entry point (e.g. <span class="lb-mono">DllMain</span>).</p>
                 </div>
+                <div>
+                    <label for="dynamicExecTimeout" class="lb-eyebrow" style="display: block; margin-bottom: 6px;">Execution Timeout (seconds, optional)</label>
+                    <input type="number" id="dynamicExecTimeout" min="0" max="1800" step="1" placeholder="Default ({{ config.analysis.process.execution_window or 0 }}s)" class="lb-input lb-mono"/>
+                    <p class="lb-muted" style="margin-top: 6px; font-size: 12px;">Optional observation window (0–1800s) to hold the payload alive before final memory scans. Leave blank for default.</p>
+                </div>
                 <button type="button" onclick="selectAnalysisType('dynamic')" class="lb-mode-cta">
                     Run Dynamic Scan
                     <svg width="12" height="12" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"/></svg>
@@ -186,6 +196,11 @@
                     <input type="text" id="edrArgs-{{ profile.name }}" data-edr-args="{{ profile.name }}"
                            placeholder="Enter arguments separated by spaces" class="lb-input lb-mono"/>
                     <p class="lb-muted" style="margin-top: 6px; font-size: 12px;">Forwarded to the spawned process on the EDR VM. <span class="lb-strong">For DLL files</span> the first argument is the exported entry point (e.g. <span class="lb-mono">DllMain</span>).</p>
+                </div>
+                <div>
+                    <label for="edrExecTimeout-{{ profile.name }}" class="lb-eyebrow" style="display: block; margin-bottom: 6px;">Execution Timeout (seconds, optional)</label>
+                    <input type="number" id="edrExecTimeout-{{ profile.name }}" min="0" max="1800" step="1" placeholder="Default (profile exec_timeout_seconds)" class="lb-input lb-mono"/>
+                    <p class="lb-muted" style="margin-top: 6px; font-size: 12px;">Optional runtime cap (0–1800s) on the EDR VM. Leave blank to use the profile default.</p>
                 </div>
                 <button type="button" onclick="selectAnalysisType('edr:{{ profile.name }}')" class="lb-mode-cta">
                     Run with {{ profile.display_name }}

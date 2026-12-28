@@ -387,7 +387,7 @@ def _build_entropy_analysis(entropy_value):
     return analysis
 
 
-def save_uploaded_file(file, config):
+def save_uploaded_file(file, config, exec_timeout=None):
     """Persist an uploaded file, compute hashes/entropy/PE info, and write file_info.json."""
     file_content = file.read()
     file.close()
@@ -425,6 +425,8 @@ def save_uploaded_file(file, config):
         'entropy_analysis': _build_entropy_analysis(entropy_value),
         'detected_type': file_type_info,
     }
+    if exec_timeout is not None:
+        file_info['exec_timeout'] = int(exec_timeout)
 
     if file_type_info['family'] == 'pe':
         file_info.update(get_pe_info(filepath, malapi_path))

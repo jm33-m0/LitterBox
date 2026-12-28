@@ -51,7 +51,8 @@ av_block_wait_seconds: 60
 
 # Hard cap on payload runtime. The agent kills the process after this
 # many seconds and the analyzer collects whatever stdout/stderr was
-# captured up to that point.
+# captured up to that point. Override per upload or per analysis via
+# `exec_timeout` when a payload needs a longer runtime validation window.
 exec_timeout_seconds: 60
 
 # Optional: where on the EDR VM to drop the payload before executing.

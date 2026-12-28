@@ -106,7 +106,12 @@ class ElasticEdrAnalyzer(BaseAnalyzer):
 
     # ---- Public split-phase API ----------------------------------------
 
-    def run_exec(self, payload_path: str, executable_args: Optional[str] = None):
+    def run_exec(
+        self,
+        payload_path: str,
+        executable_args: Optional[str] = None,
+        exec_timeout: Optional[int] = None,
+    ):
         """Phase 1: dispatch + exec. Returns (phase_1_dict, continuation).
 
         `phase_1_dict` is what the operator sees first — it has the agent's
@@ -119,7 +124,9 @@ class ElasticEdrAnalyzer(BaseAnalyzer):
         lock busy, etc.) — in that case there's nothing more to do.
         """
         try:
-            return self._run_exec_phase(payload_path, executable_args)
+            return self._run_exec_phase(
+                payload_path, executable_args, exec_timeout=exec_timeout
+            )
         except Exception as exc:
             logger.exception("Elastic EDR Phase 1 failed")
             return {
@@ -139,6 +146,7 @@ class ElasticEdrAnalyzer(BaseAnalyzer):
                 continuation["hostname"],
                 continuation["run_start"],
                 continuation.get("file_name"),
+                exec_timeout=continuation.get("exec_timeout_seconds"),
             )
         except Exception as exc:
             logger.exception("Elastic EDR Phase 2 failed")
@@ -158,9 +166,16 @@ class ElasticEdrAnalyzer(BaseAnalyzer):
 
     # ---- core flow ------------------------------------------------------
 
-    def _run(self, payload_path: str, executable_args: Optional[str]) -> dict:
+    def _run(
+        self,
+        payload_path: str,
+        executable_args: Optional[str],
+        exec_timeout: Optional[int] = None,
+    ) -> dict:
         """Synchronous full pipeline. Phase 1 then Phase 2 inline."""
-        phase_1, continuation = self._run_exec_phase(payload_path, executable_args)
+        phase_1, continuation = self._run_exec_phase(
+            payload_path, executable_args, exec_timeout=exec_timeout
+        )
         if continuation is None:
             return phase_1
         return self._correlate_and_finalize(
@@ -169,9 +184,15 @@ class ElasticEdrAnalyzer(BaseAnalyzer):
             continuation["hostname"],
             continuation["run_start"],
             continuation.get("file_name"),
+            exec_timeout=continuation.get("exec_timeout_seconds"),
         )
 
-    def _run_exec_phase(self, payload_path: str, executable_args: Optional[str]):
+    def _run_exec_phase(
+        self,
+        payload_path: str,
+        executable_args: Optional[str],
+        exec_timeout: Optional[int] = None,
+    ):
         """Returns (phase_1_dict, continuation). Continuation is None for
         terminal failures (no point running Phase 2)."""
         if not os.path.isfile(payload_path):
@@ -232,6 +253,11 @@ class ElasticEdrAnalyzer(BaseAnalyzer):
                 "profile": self.profile.name,
             }, None
 
+        effective_exec_timeout = (
+            int(exec_timeout)
+            if exec_timeout is not None
+            else self.profile.exec_timeout_seconds
+        )
         run_start = datetime.now(timezone.utc)
         # The lock is held only for the agent-touching window (exec + wait
         # for exit + log fetch). Once that's done we release it so other
@@ -241,7 +267,8 @@ class ElasticEdrAnalyzer(BaseAnalyzer):
         # cannot pollute this run's results.
         try:
             exec_outcome = self._run_locked(
-                file_bytes, filename, executable_args, hostname, run_start, info
+                file_bytes, filename, executable_args, hostname, run_start, info,
+                exec_timeout_seconds=effective_exec_timeout,
             )
         finally:
             try:
@@ -314,6 +341,7 @@ class ElasticEdrAnalyzer(BaseAnalyzer):
                 "run_start": run_start.isoformat(),
                 "run_end": None,
                 "wait_seconds_for_alerts": max_wait,
+                "exec_timeout_seconds": effective_exec_timeout,
                 "blocked_by_av": is_blocked,
             },
         }
@@ -323,6 +351,7 @@ class ElasticEdrAnalyzer(BaseAnalyzer):
             "hostname": hostname,
             "run_start": run_start,
             "phase_1": phase_1,
+            "exec_timeout_seconds": effective_exec_timeout,
             # Filename of the dispatched payload — used by the alert query
             # to scope correlation to alerts touching THIS specific payload
             # rather than everything happening on the host during the run
@@ -339,6 +368,7 @@ class ElasticEdrAnalyzer(BaseAnalyzer):
         hostname: str,
         run_start: datetime,
         agent_info: dict,
+        exec_timeout_seconds: Optional[int] = None,
     ) -> dict:
         """Agent-touching half of the run. Returns either:
 
@@ -404,7 +434,12 @@ class ElasticEdrAnalyzer(BaseAnalyzer):
             }
 
         # Step 4 — wait for exec to exit, with a timeout.
-        still_running = self._wait_for_exit(self.profile.exec_timeout_seconds)
+        effective_timeout = (
+            exec_timeout_seconds
+            if exec_timeout_seconds is not None
+            else self.profile.exec_timeout_seconds
+        )
+        still_running = self._wait_for_exit(effective_timeout)
         exec_end = datetime.now(timezone.utc)
 
         # Step 5 — kill only if the process is still alive at the timeout.
@@ -444,6 +479,7 @@ class ElasticEdrAnalyzer(BaseAnalyzer):
         hostname: str,
         run_start: datetime,
         file_name: Optional[str] = None,
+        exec_timeout: Optional[int] = None,
     ) -> dict:
         """Unlocked phase: poll Elastic until alerts arrive (or the wait
         budget is exhausted), let the count settle for a few seconds in
@@ -484,6 +520,7 @@ class ElasticEdrAnalyzer(BaseAnalyzer):
             agent_info, outcome["exec_logs"], outcome["pid"],
             run_start, run_end, hostname, alerts,
             file_name=file_name,
+            exec_timeout=exec_timeout,
         )
 
     def _poll_alerts(
@@ -709,6 +746,7 @@ class ElasticEdrAnalyzer(BaseAnalyzer):
         hostname: str,
         alerts: List[Alert],
         file_name: Optional[str] = None,
+        exec_timeout: Optional[int] = None,
     ) -> dict:
         alert_dicts = [a.to_dict() for a in alerts]
         high_severity_count = sum(1 for a in alerts if a.severity in HIGH_SEVERITY)
@@ -747,6 +785,11 @@ class ElasticEdrAnalyzer(BaseAnalyzer):
                 "run_start": run_start.isoformat(),
                 "run_end": run_end.isoformat(),
                 "wait_seconds_for_alerts": self.profile.wait_seconds_for_alerts,
+                "exec_timeout_seconds": (
+                    exec_timeout
+                    if exec_timeout is not None
+                    else self.profile.exec_timeout_seconds
+                ),
             },
         }
 

@@ -957,32 +957,34 @@ document.addEventListener('DOMContentLoaded', function() {
                 
             } else if (type === 'all') {
                 // "All" pipeline: static + (every registered EDR) in parallel,
-                // then dynamic. Args (if any) shared across dynamic + EDR.
+                // then dynamic. Args and optional timeout shared across dynamic + EDR.
                 const argsInput = document.getElementById('allAnalysisArgs');
                 const argsValue = argsInput ? argsInput.value : '';
                 const args = argsValue.split(' ').filter(arg => arg.trim() !== '');
                 localStorage.setItem('analysisArgs', JSON.stringify(args));
+                saveExecTimeout('allExecTimeout');
                 window.location.href = `/analyze/all/${currentFileHash}`;
             } else if (type === 'dynamic') {
-                // Get user-specified arguments for dynamic analysis
+                // Get user-specified arguments and optional timeout for dynamic analysis
                 const argsInput = document.getElementById('analysisArgs').value;
                 const args = argsInput.split(' ').filter(arg => arg.trim() !== '');
 
-                // Save arguments to localStorage
+                // Save arguments and optional timeout to localStorage
                 localStorage.setItem('analysisArgs', JSON.stringify(args));
+                saveExecTimeout('dynamicExecTimeout');
 
                 // Navigate to dynamic analysis
                 window.location.href = `/analyze/${type}/${currentFileHash}`;
             } else if (type.startsWith('edr:')) {
                 // EDR profile dispatch: type is "edr:<profile_name>".
-                // Each profile body has its own args input (id =
-                // edrArgs-<profile>); read it, persist to localStorage so
-                // the results page's POST forwards it to Whiskers.
+                // Each profile body has its own args + timeout inputs; persist
+                // to localStorage so the results page's POST forwards them.
                 const profile = type.slice(4);
                 const argsInput = document.getElementById(`edrArgs-${profile}`);
                 const argsValue = argsInput ? argsInput.value : '';
                 const args = argsValue.split(' ').filter(arg => arg.trim() !== '');
                 localStorage.setItem('analysisArgs', JSON.stringify(args));
+                saveExecTimeout(`edrExecTimeout-${profile}`);
                 window.location.href = `/analyze/edr/${encodeURIComponent(profile)}/${currentFileHash}`;
             } else {
                 // Navigate to static analysis
@@ -990,5 +992,20 @@ document.addEventListener('DOMContentLoaded', function() {
             }
         }, UPLOAD_CONFIG.transitionDelay);
     };
+
+    function saveExecTimeout(inputId) {
+        const el = document.getElementById(inputId);
+        const raw = el ? el.value.trim() : '';
+        if (raw === '') {
+            localStorage.removeItem('analysisExecTimeout');
+            return;
+        }
+        const parsed = parseInt(raw, 10);
+        if (!Number.isNaN(parsed) && parsed >= 0 && parsed <= 1800) {
+            localStorage.setItem('analysisExecTimeout', String(parsed));
+        } else {
+            localStorage.removeItem('analysisExecTimeout');
+        }
+    }
 
 });

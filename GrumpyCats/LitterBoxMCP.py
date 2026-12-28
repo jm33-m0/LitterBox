@@ -61,13 +61,14 @@ async def _call(fn, *args, **kwargs):
 async def upload_payload(
     path: Annotated[str, Field(description="Local path to the payload file (visible to the LitterBox server's filesystem).")],
     name: Annotated[Optional[str], Field(description="Optional override for the uploaded filename.")] = None,
+    exec_timeout: Annotated[Optional[int], Field(description="Optional execution timeout in seconds (0-1800) stored on this upload and applied to subsequent dynamic and EDR runs unless overridden per run.", ge=0, le=1800)] = None,
 ) -> dict:
     """Upload a payload (.exe / .dll / .bin / .lnk / .docx / .xlsx) for later analysis.
 
     Returns the file's MD5 hash and basic metadata. Use the hash with the
     `analyze_*` and `get_*` tools.
     """
-    return await _call(client.upload_file, path, file_name=name)
+    return await _call(client.upload_file, path, file_name=name, exec_timeout=exec_timeout)
 
 
 @mcp.tool()
@@ -95,14 +96,17 @@ async def analyze_static(
 async def analyze_dynamic(
     target: Annotated[str, Field(description="MD5 hash of an uploaded file OR a numeric PID for a running process.")],
     cmd_args: Annotated[Optional[List[str]], Field(description="Command-line arguments passed to the payload.")] = None,
+    exec_timeout: Annotated[Optional[int], Field(description="Optional override for the dynamic execution window in seconds (0-1800). Defaults to upload-time exec_timeout or server config.", ge=0, le=1800)] = None,
     wait: Annotated[bool, Field(description="Block until the scan finishes (recommended).")] = True,
 ) -> dict:
-    """Run dynamic analysis (in-memory YARA, PE-Sieve, Moneta, Patriot, HSB, RedEdr).
+    """Run dynamic analysis (in-memory YARA, PE-Sieve, Moneta, Patriot, HSB, RedEdr)
+    across the root process and any spawned child processes.
 
     Note: dynamic analysis EXECUTES the payload. Confirm with the user first.
     """
     return await _call(
-        client.analyze_file, target, "dynamic", cmd_args=cmd_args, wait_for_completion=wait
+        client.analyze_file, target, "dynamic",
+        cmd_args=cmd_args, wait_for_completion=wait, exec_timeout=exec_timeout,
     )
 
 
@@ -202,18 +206,22 @@ async def analyze_edr(
     profile: Annotated[str, Field(description="EDR profile name (matches Config/edr_profiles/<name>.yml).")],
     cmd_args: Annotated[Optional[List[str]], Field(description="Command-line arguments passed to the payload.")] = None,
     xor_key: Annotated[Optional[int], Field(description="Single byte (0-255) to XOR-encode the payload in transit (anti-AV).", ge=0, le=255)] = None,
-    wait: Annotated[bool, Field(description="Block until Phase-2 (Elastic alert correlation) settles.")] = True,
+    exec_timeout: Annotated[Optional[int], Field(description="Optional override for payload execution window in seconds (0-1800). Defaults to upload-time exec_timeout or profile exec_timeout_seconds.", ge=0, le=1800)] = None,
+    wait: Annotated[bool, Field(description="Block until Phase-2 (alert correlation) settles.")] = True,
     timeout: Annotated[float, Field(description="Phase-2 wait timeout in seconds.", ge=10, le=600)] = 180.0,
 ) -> dict:
-    """Dispatch a payload to a registered EDR profile (Whiskers agent + Elastic Defend).
+    """Dispatch a payload to a registered EDR profile (Whiskers agent + Elastic Defend / Fibratus).
 
     Note: this EXECUTES the payload on the EDR VM. Confirm with the user first.
 
     Two-phase: Phase-1 (synchronous) handles agent dispatch + lock + execution; Phase-2
-    (server-side daemon) correlates Elastic alerts. With wait=True, the server returns
+    (server-side daemon) correlates EDR alerts. With wait=True, the server returns
     once Phase-2 settles or `timeout` elapses.
     """
-    phase1 = await _call(client.analyze_edr, file_hash, profile, cmd_args=cmd_args, xor_key=xor_key)
+    phase1 = await _call(
+        client.analyze_edr, file_hash, profile,
+        cmd_args=cmd_args, xor_key=xor_key, exec_timeout=exec_timeout,
+    )
     if not wait or (phase1 or {}).get('status') != 'polling_alerts':
         return {'phase_1': phase1, 'phase_2': None}
     phase2 = await _call(client.wait_for_edr_completion, file_hash, profile, 3.0, timeout)

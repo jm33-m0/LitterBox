@@ -76,9 +76,19 @@ class AnalysisCore {
         this.startTimer();
 
         try {
-            // Retrieve the arguments from localStorage
+            // Retrieve the arguments and optional execution timeout from localStorage
             const savedArgs = localStorage.getItem('analysisArgs');
             const args = savedArgs ? JSON.parse(savedArgs) : []; // Default to an empty array if no args are saved
+            const body = { args };
+            if (this.analysisType === 'dynamic' || this.analysisType === 'edr') {
+                const rawTimeout = localStorage.getItem('analysisExecTimeout');
+                if (rawTimeout !== null && rawTimeout !== '') {
+                    const parsedTimeout = parseInt(rawTimeout, 10);
+                    if (!Number.isNaN(parsedTimeout) && parsedTimeout >= 0 && parsedTimeout <= 1800) {
+                        body.exec_timeout = parsedTimeout;
+                    }
+                }
+            }
 
             // POST to the same path the page was loaded from. This naturally
             // handles the EDR case (/analyze/edr/<profile>/<hash>) without
@@ -88,9 +98,7 @@ class AnalysisCore {
                 headers: {
                     'Content-Type': 'application/json'
                 },
-                body: JSON.stringify({
-                    args // Dynamically include the arguments retrieved from storage
-                })
+                body: JSON.stringify(body)
             });
 
             const data = await response.json();

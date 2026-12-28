@@ -67,6 +67,10 @@ def _add_intake(subparsers):
         help="Run analysis after upload",
     )
     upload.add_argument("--args", nargs="+", help="Command line arguments for dynamic analysis")
+    upload.add_argument(
+        "--exec-timeout", type=int,
+        help="Execution timeout in seconds (0-1800) stored on this upload for dynamic and EDR runs",
+    )
 
     driver = subparsers.add_parser("upload-driver", help="Upload kernel driver")
     driver.add_argument("file", help="Driver file to upload")
@@ -105,6 +109,10 @@ def _add_edr(subparsers):
     run.add_argument("--profile", required=True, help="EDR profile name (Config/edr_profiles/<name>.yml)")
     run.add_argument("--args", nargs="+", help="Command-line arguments passed to the payload")
     run.add_argument("--xor-key", type=int, help="Single byte (0-255) used to XOR-encode the payload in transit")
+    run.add_argument(
+        "--exec-timeout", type=int,
+        help="Override profile exec_timeout_seconds for this run (0-1800)",
+    )
     run.add_argument("--wait", action="store_true", help="Poll until Phase-2 settles")
     run.add_argument("--timeout", type=float, default=180.0, help="Phase-2 wait timeout in seconds (default 180)")
 

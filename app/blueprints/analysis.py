@@ -105,8 +105,16 @@ def _perform_file_analysis(analysis_type, target):
         results_file = 'static_analysis_results.json'
     else:
         cmd_args = _extract_and_validate_args(request, app.logger)
-        app.logger.debug(f"Performing dynamic analysis on target: {file_path}, is_pid: False")
-        results = deps.manager.run_dynamic_analysis(file_path, False, cmd_args)
+        exec_timeout, timeout_err = _resolve_exec_timeout(request, result_path, app.logger)
+        if timeout_err:
+            return jsonify({'error': timeout_err}), 400
+        app.logger.debug(
+            f"Performing dynamic analysis on target: {file_path}, "
+            f"is_pid: False, exec_timeout: {exec_timeout}"
+        )
+        results = deps.manager.run_dynamic_analysis(
+            file_path, False, cmd_args, exec_timeout=exec_timeout
+        )
         results_file = 'dynamic_analysis_results.json'
 
     return _handle_analysis_results(results, result_path, results_file)
@@ -134,6 +142,54 @@ def _extract_and_validate_args(req, logger):
     except Exception as e:
         logger.error(f"Error parsing request data: {e}")
         return []
+
+
+def _extract_exec_timeout(req, logger):
+    """Parse optional per-request `exec_timeout` (seconds, 0..1800) from POST JSON."""
+    try:
+        request_data = req.get_json(silent=True) or {}
+    except Exception as e:
+        logger.error(f"Error parsing exec_timeout from request data: {e}")
+        return None, None
+
+    if not isinstance(request_data, dict) or 'exec_timeout' not in request_data:
+        return None, None
+
+    raw = request_data.get('exec_timeout')
+    if raw is None or raw == '':
+        return None, None
+    if isinstance(raw, bool):
+        return None, 'exec_timeout must be an integer between 0 and 1800 seconds'
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None, 'exec_timeout must be an integer between 0 and 1800 seconds'
+    if value < 0 or value > 1800:
+        return None, 'exec_timeout must be between 0 and 1800 seconds'
+    return value, None
+
+
+def _resolve_exec_timeout(req, result_path, logger):
+    """Resolve effective `exec_timeout` for a run:
+      1. Explicit `exec_timeout` in the analysis POST JSON body (highest priority)
+      2. Upload-time `exec_timeout` saved in `<result_path>/file_info.json`
+      3. None (caller falls back to server config / EDR profile default)
+    """
+    explicit, err = _extract_exec_timeout(req, logger)
+    if err or explicit is not None:
+        return explicit, err
+    if not result_path:
+        return None, None
+    try:
+        info = json_helpers.load_json_file(os.path.join(result_path, 'file_info.json')) or {}
+        stored = info.get('exec_timeout')
+        if stored is not None and not isinstance(stored, bool):
+            val = int(stored)
+            if 0 <= val <= 1800:
+                return val, None
+    except Exception as e:
+        logger.debug(f"Could not read upload-time exec_timeout from file_info.json: {e}")
+    return None, None
 
 
 def _handle_analysis_results(results, result_path, results_filename):
@@ -238,10 +294,13 @@ def analyze_edr(profile, target):
     # exported entry point — Whiskers invokes it via its built-in DLL loader.
     cmd_args = _extract_and_validate_args(request, app.logger)
     executable_args = ' '.join(cmd_args) if cmd_args else None
+    exec_timeout, timeout_err = _resolve_exec_timeout(request, result_path, app.logger)
+    if timeout_err:
+        return jsonify({'error': timeout_err}), 400
 
     app.logger.debug(
         f"Dispatching to EDR profile {profile!r} with payload {file_path} "
-        f"args={executable_args!r}"
+        f"args={executable_args!r} exec_timeout={exec_timeout!r}"
     )
     results_filename = f'edr_{profile}_results.json'
 
@@ -271,6 +330,7 @@ def analyze_edr(profile, target):
         results = deps.edr_registry.dispatch_split(
             profile, file_path, app.config, _on_phase_2_done,
             executable_args=executable_args,
+            exec_timeout=exec_timeout,
         )
     except Exception as e:
         app.logger.error(f"EDR dispatch failed: {e}", exc_info=True)

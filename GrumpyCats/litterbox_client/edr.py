@@ -30,19 +30,25 @@ class EdrMixin:
         response = self._make_request("GET", "/api/edr/agents/status")
         return response.json()
 
+    # Default execution window headroom (seconds) for Phase-1 EDR POSTs, which
+    # block synchronously while the EDR VM holds the payload alive.
+    _DEFAULT_EDR_EXEC_TIMEOUT = 60
+    _EDR_HTTP_OVERHEAD = 240
+
     def analyze_edr(
         self,
         file_hash: str,
         profile: str,
         cmd_args: Optional[List[str]] = None,
         xor_key: Optional[int] = None,
+        exec_timeout: Optional[int] = None,
     ) -> Dict:
         """Dispatch a payload to a registered EDR profile.
 
-        Returns the Phase-1 result immediately (status='polling_alerts'
-        on a successful exec; 'blocked_by_av' / 'agent_unreachable' /
-        'busy' / 'error' otherwise). Phase-2 (alert correlation) runs in
-        a server-side daemon thread; poll
+        Returns the Phase-1 result immediately after execution completes
+        (status='polling_alerts' on a successful exec; 'blocked_by_av' /
+        'agent_unreachable' / 'busy' / 'error' otherwise). Phase-2 (alert
+        correlation) runs in a server-side daemon thread; poll
         `get_edr_results(file_hash, profile)` until status is no longer
         'polling_alerts', or use `wait_for_edr_completion` below.
         """
@@ -53,9 +59,22 @@ class EdrMixin:
             if not 0 <= xor_key <= 255:
                 raise ValueError(f"xor_key must be 0-255, got {xor_key}")
             data["xor_key"] = xor_key
+        if exec_timeout is not None:
+            if isinstance(exec_timeout, bool) or not 0 <= int(exec_timeout) <= 1800:
+                raise ValueError(f"exec_timeout must be 0-1800 seconds, got {exec_timeout}")
+            data["exec_timeout"] = int(exec_timeout)
+
+        upload_timeout = self._file_exec_timeouts.get(file_hash)
+        effective_exec = (
+            int(exec_timeout)
+            if exec_timeout is not None
+            else (upload_timeout if upload_timeout is not None else self._DEFAULT_EDR_EXEC_TIMEOUT)
+        )
+        request_timeout = max(self.timeout, effective_exec + self._EDR_HTTP_OVERHEAD)
 
         response = self._make_request(
-            "POST", f"/analyze/edr/{profile}/{file_hash}", json=data,
+            "POST", f"/analyze/edr/{profile}/{file_hash}",
+            json=data, timeout=request_timeout,
         )
         return response.json()
 

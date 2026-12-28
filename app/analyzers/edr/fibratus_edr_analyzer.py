@@ -90,10 +90,17 @@ class FibratusEdrAnalyzer(BaseAnalyzer):
 
     # ---- Public split-phase API ----------------------------------------
 
-    def run_exec(self, payload_path: str, executable_args: Optional[str] = None):
+    def run_exec(
+        self,
+        payload_path: str,
+        executable_args: Optional[str] = None,
+        exec_timeout: Optional[int] = None,
+    ):
         """Phase 1. Returns (phase_1_dict, continuation)."""
         try:
-            return self._run_exec_phase(payload_path, executable_args)
+            return self._run_exec_phase(
+                payload_path, executable_args, exec_timeout=exec_timeout
+            )
         except Exception as exc:
             logger.exception("Fibratus EDR Phase 1 failed")
             return {
@@ -112,6 +119,7 @@ class FibratusEdrAnalyzer(BaseAnalyzer):
                 continuation["hostname"],
                 continuation["run_start"],
                 continuation.get("file_name"),
+                exec_timeout=continuation.get("exec_timeout_seconds"),
             )
         except Exception as exc:
             logger.exception("Fibratus EDR Phase 2 failed")
@@ -123,8 +131,15 @@ class FibratusEdrAnalyzer(BaseAnalyzer):
 
     # ---- core flow ------------------------------------------------------
 
-    def _run(self, payload_path: str, executable_args: Optional[str]) -> dict:
-        phase_1, continuation = self._run_exec_phase(payload_path, executable_args)
+    def _run(
+        self,
+        payload_path: str,
+        executable_args: Optional[str],
+        exec_timeout: Optional[int] = None,
+    ) -> dict:
+        phase_1, continuation = self._run_exec_phase(
+            payload_path, executable_args, exec_timeout=exec_timeout
+        )
         if continuation is None:
             return phase_1
         return self._correlate_and_finalize(
@@ -133,9 +148,15 @@ class FibratusEdrAnalyzer(BaseAnalyzer):
             continuation["hostname"],
             continuation["run_start"],
             continuation.get("file_name"),
+            exec_timeout=continuation.get("exec_timeout_seconds"),
         )
 
-    def _run_exec_phase(self, payload_path: str, executable_args: Optional[str]):
+    def _run_exec_phase(
+        self,
+        payload_path: str,
+        executable_args: Optional[str],
+        exec_timeout: Optional[int] = None,
+    ):
         if not os.path.isfile(payload_path):
             return {
                 "status": "error",
@@ -194,10 +215,16 @@ class FibratusEdrAnalyzer(BaseAnalyzer):
                 "profile": self.profile.name,
             }, None
 
+        effective_exec_timeout = (
+            int(exec_timeout)
+            if exec_timeout is not None
+            else self.profile.exec_timeout_seconds
+        )
         run_start = datetime.now(timezone.utc)
         try:
             exec_outcome = self._run_locked(
-                file_bytes, filename, executable_args, hostname, run_start, info
+                file_bytes, filename, executable_args, hostname, run_start, info,
+                exec_timeout_seconds=effective_exec_timeout,
             )
         finally:
             try:
@@ -250,6 +277,7 @@ class FibratusEdrAnalyzer(BaseAnalyzer):
                 "run_start": run_start.isoformat(),
                 "run_end": None,
                 "wait_seconds_for_alerts": max_wait,
+                "exec_timeout_seconds": effective_exec_timeout,
                 "blocked_by_av": is_blocked,
             },
         }
@@ -259,6 +287,7 @@ class FibratusEdrAnalyzer(BaseAnalyzer):
             "hostname": hostname,
             "run_start": run_start,
             "phase_1": phase_1,
+            "exec_timeout_seconds": effective_exec_timeout,
             "file_name": filename,
         }
         return phase_1, continuation
@@ -271,6 +300,7 @@ class FibratusEdrAnalyzer(BaseAnalyzer):
         hostname: str,
         run_start: datetime,
         agent_info: dict,
+        exec_timeout_seconds: Optional[int] = None,
     ) -> dict:
         """Agent-touching half — XOR-on-the-wire exec + wait + log fetch.
         Identical mechanics to the Elastic flow; only the surrounding
@@ -318,7 +348,12 @@ class FibratusEdrAnalyzer(BaseAnalyzer):
                 "_final": True,
             }
 
-        still_running = self._wait_for_exit(self.profile.exec_timeout_seconds)
+        effective_timeout = (
+            exec_timeout_seconds
+            if exec_timeout_seconds is not None
+            else self.profile.exec_timeout_seconds
+        )
+        still_running = self._wait_for_exit(effective_timeout)
         exec_end = datetime.now(timezone.utc)
 
         if still_running:
@@ -348,6 +383,7 @@ class FibratusEdrAnalyzer(BaseAnalyzer):
         hostname: str,
         run_start: datetime,
         file_name: Optional[str] = None,
+        exec_timeout: Optional[int] = None,
     ) -> dict:
         kind = outcome["kind"]
         max_wait = (
@@ -378,6 +414,7 @@ class FibratusEdrAnalyzer(BaseAnalyzer):
         return self._success_result(
             agent_info, outcome["exec_logs"], outcome["pid"],
             run_start, run_end, hostname, alerts, file_name=file_name,
+            exec_timeout=exec_timeout,
         )
 
     def _poll_alerts(
@@ -714,6 +751,7 @@ class FibratusEdrAnalyzer(BaseAnalyzer):
         hostname: str,
         alerts: List[dict],  # already normalized by _normalize_and_filter
         file_name: Optional[str] = None,
+        exec_timeout: Optional[int] = None,
     ) -> dict:
         high_severity_count = sum(1 for a in alerts if a["severity"] in HIGH_SEVERITY)
         killed_by_edr = self._classify_kill(exec_logs, filename=file_name, alerts=alerts)
@@ -744,6 +782,11 @@ class FibratusEdrAnalyzer(BaseAnalyzer):
                 "run_start": run_start.isoformat(),
                 "run_end": run_end.isoformat(),
                 "wait_seconds_for_alerts": self.profile.wait_seconds_for_alerts,
+                "exec_timeout_seconds": (
+                    exec_timeout
+                    if exec_timeout is not None
+                    else self.profile.exec_timeout_seconds
+                ),
             },
         }
 

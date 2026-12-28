@@ -78,7 +78,13 @@ def get_profile(name: str) -> Optional[EdrProfile]:
     return _PROFILES.get(name)
 
 
-def dispatch(profile_name: str, payload_path: str, config: dict) -> dict:
+def dispatch(
+    profile_name: str,
+    payload_path: str,
+    config: dict,
+    executable_args: Optional[str] = None,
+    exec_timeout: Optional[int] = None,
+) -> dict:
     """Run one payload against `profile_name`. Returns the analyzer's
     findings dict (see elastic_edr_analyzer for the schema). Raises
     KeyError if the profile is not registered — callers should validate
@@ -93,9 +99,13 @@ def dispatch(profile_name: str, payload_path: str, config: dict) -> dict:
         raise KeyError(f"unknown EDR profile: {profile_name!r}")
 
     analyzer = _make_analyzer(profile, config)
-    analyzer.analyze(payload_path)
     try:
-        return analyzer.get_results()
+        phase_1, continuation = analyzer.run_exec(
+            payload_path, executable_args=executable_args, exec_timeout=exec_timeout
+        )
+        if continuation is None:
+            return phase_1
+        return analyzer.run_correlation(continuation)
     finally:
         analyzer.cleanup()
 
@@ -106,6 +116,7 @@ def dispatch_split(
     config: dict,
     on_phase_2_done: Callable[[dict], None],
     executable_args: Optional[str] = None,
+    exec_timeout: Optional[int] = None,
 ) -> dict:
     """Split-phase dispatch.
 
@@ -128,7 +139,9 @@ def dispatch_split(
         raise KeyError(f"unknown EDR profile: {profile_name!r}")
 
     analyzer = _make_analyzer(profile, config)
-    phase_1, continuation = analyzer.run_exec(payload_path, executable_args)
+    phase_1, continuation = analyzer.run_exec(
+        payload_path, executable_args, exec_timeout=exec_timeout
+    )
 
     if continuation is None:
         # Terminal failure (busy, agent unreachable, missing file, etc.) —

@@ -43,6 +43,12 @@
             </div>
         {% endif %}
         {% set meta = analysis_results.analysis_metadata or {} %}
+        {% if meta.execution_window is defined and meta.execution_window is not none %}
+            <div class="lb-hash-row">
+                <div class="lb-hash-label">Window</div>
+                <div class="lb-hash-value lb-mono">{{ meta.execution_window|int }}s{% if meta.actual_execution_time is defined %} <span class="lb-muted">(observed {{ "%.1f"|format(meta.actual_execution_time) }}s)</span>{% endif %}</div>
+            </div>
+        {% endif %}
         {% if meta.process_tree and meta.process_tree|length > 1 %}
             <div class="lb-hash-row">
                 <div class="lb-hash-label">Process Tree</div>

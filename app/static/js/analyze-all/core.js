@@ -28,6 +28,24 @@ function loadArgs() {
 }
 const ARGS = loadArgs();
 
+function loadExecTimeout() {
+    try {
+        const raw = localStorage.getItem('analysisExecTimeout');
+        if (raw === null || raw === '') return null;
+        const parsed = parseInt(raw, 10);
+        return (!Number.isNaN(parsed) && parsed >= 0 && parsed <= 1800) ? parsed : null;
+    } catch {
+        return null;
+    }
+}
+const EXEC_TIMEOUT = loadExecTimeout();
+
+function execPostBody() {
+    const body = { args: ARGS };
+    if (EXEC_TIMEOUT !== null) body.exec_timeout = EXEC_TIMEOUT;
+    return JSON.stringify(body);
+}
+
 function row(stage, profile = null) {
     const sel = profile
         ? `.lb-all-row[data-stage="${stage}"][data-profile="${profile}"]`
@@ -176,7 +194,7 @@ async function runEdrProfile(profile) {
     startTicker('edr', profile);
     try {
         const resp = await fetch(`/analyze/edr/${encodeURIComponent(profile)}/${cfg.fileHash}`, {
-            method: 'POST', headers: POST_HEADERS, body: JSON.stringify({ args: ARGS }),
+            method: 'POST', headers: POST_HEADERS, body: execPostBody(),
         });
         const data = await resp.json().catch(() => ({}));
         const phase1 = (data.results && data.results.edr) || data;
@@ -251,7 +269,7 @@ async function runDynamic() {
     startTicker('dynamic');
     try {
         const resp = await fetch(`/analyze/dynamic/${cfg.fileHash}`, {
-            method: 'POST', headers: POST_HEADERS, body: JSON.stringify({ args: ARGS }),
+            method: 'POST', headers: POST_HEADERS, body: execPostBody(),
         });
         const data = await resp.json().catch(() => ({}));
         if (!resp.ok || data.status === 'error') {

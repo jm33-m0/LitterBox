@@ -38,6 +38,7 @@ class _BaseClient:
         self.logger = logger or logging.getLogger(__name__)
         self.proxy_config = proxy_config
         self.headers = headers or {}
+        self._file_exec_timeouts: Dict[str, int] = {}
         self.session = self._create_session(max_retries)
 
     # ---- session lifecycle ---------------------------------------------
@@ -46,11 +47,14 @@ class _BaseClient:
         """Create and configure requests session with retries."""
         session = requests.Session()
 
+        # Retry only safe/idempotent methods. Retrying POST on a read timeout
+        # or 5xx during a long dynamic/EDR run would re-dispatch the payload
+        # (hitting 409 busy or spawning duplicate executions).
         retry_strategy = Retry(
             total=max_retries,
             backoff_factor=0.5,
             status_forcelist=[429, 500, 502, 503, 504],
-            allowed_methods=["HEAD", "GET", "POST", "PUT", "DELETE", "OPTIONS", "TRACE"],
+            allowed_methods=["HEAD", "GET", "OPTIONS", "TRACE"],
         )
         adapter = HTTPAdapter(max_retries=retry_strategy)
         session.mount("http://", adapter)

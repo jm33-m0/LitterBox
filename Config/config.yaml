@@ -36,7 +36,12 @@ utils:
 
 analysis:
   process:
-    init_wait_time: 5        # Time in seconds to wait for payload initialization
+    init_wait_time: 5        # Time in seconds to wait for initial process-tree startup
+    execution_window: 0      # Default runtime observation window in seconds (0 = scan immediately after init; override at upload or per analysis)
+    poll_interval: 0.5       # Process-tree polling interval during execution_window
+    scan_on_init: true       # Run baseline memory scan after init_wait_time (catches short-lived samples)
+    scan_new_children: true  # Opportunistically scan newly spawned children once settled
+    child_settle_time: 2     # Seconds to let a newly discovered child initialize before scanning
     max_child_processes: 16  # Safety cap on scanned descendant PIDs per run
   
   doppelganger:

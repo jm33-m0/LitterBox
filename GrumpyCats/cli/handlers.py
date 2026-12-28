@@ -19,16 +19,19 @@ from litterbox_client import LitterBoxClient
 
 
 def _cmd_upload(client: LitterBoxClient, args):
-    result = client.upload_file(args.file, file_name=args.name)
+    exec_timeout = getattr(args, "exec_timeout", None)
+    result = client.upload_file(args.file, file_name=args.name, exec_timeout=exec_timeout)
     file_hash = result["file_info"]["md5"]
     print(f"File uploaded successfully. Hash: {file_hash}")
 
     for analysis_type in args.analysis or []:
         print(f"Running {analysis_type} analysis...")
         analysis_args = args.args if analysis_type == "dynamic" else None
+        run_timeout = exec_timeout if analysis_type == "dynamic" else None
         result = client.analyze_file(
             file_hash, analysis_type,
             cmd_args=analysis_args, wait_for_completion=True,
+            exec_timeout=run_timeout,
         )
         _print_analysis_result(result)
 
@@ -95,6 +98,7 @@ def _cmd_edr_run(client: LitterBoxClient, args):
     phase1 = client.analyze_edr(
         args.hash, args.profile,
         cmd_args=args.args, xor_key=args.xor_key,
+        exec_timeout=getattr(args, "exec_timeout", None),
     )
     print("Phase-1 result:")
     print(json.dumps(phase1, indent=2))
