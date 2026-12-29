@@ -1,5 +1,8 @@
 # app/analyzers/dynamic/patriot_analyzer.py
+import functools
+import os
 import re
+import struct
 from ..base import BaseSubprocessAnalyzer
 
 
@@ -16,6 +19,106 @@ _MEMORY_PROTECTION_FLAGS = {
     0x200: "PAGE_NOCACHE",
     0x400: "PAGE_WRITECOMBINE",
 }
+
+# Windows 11 24H2+ maps a kernel-managed executable page at ImageBase + SizeOfImage
+# (dynamic-relocation / retpoline / hotpatch thunk) inside MEM_IMAGE allocations
+# for stock OS binaries. Patriot checks every +X region against PE section headers
+# and flags that trailing page as "does not aligned with section header".
+_PE_INTEGRITY_UNALIGNED_MARKER = "does not aligned with section header"
+_WINDOWS_OS_MODULE_RE = re.compile(
+    r"^(?:\\Device\\[^\\]+|[A-Za-z]:)?\\Windows\\((?:System32|SysWOW64|WinSxS)\\.+)$",
+    re.IGNORECASE,
+)
+
+
+def _resolve_windows_system_binary(module_path, system_root=None):
+    """Map an NT device or Win32 path under Windows\\{System32,SysWOW64,WinSxS} to a local path."""
+    if not module_path or not isinstance(module_path, str):
+        return None
+    normalized = module_path.strip().replace("/", "\\")
+    match = _WINDOWS_OS_MODULE_RE.match(normalized)
+    if not match:
+        return None
+    rel_parts = match.group(1).split("\\")
+    if not rel_parts or any(part in ("", ".", "..") for part in rel_parts):
+        return None
+    root = system_root if system_root is not None else os.environ.get("SystemRoot", r"C:\Windows")
+    return os.path.join(root, *rel_parts)
+
+
+@functools.lru_cache(maxsize=512)
+def _read_pe_size_of_image_cached(file_path, mtime_ns, file_size):
+    """Parse OPTIONAL_HEADER.SizeOfImage from a PE32/PE32+ file on disk."""
+    try:
+        with open(file_path, "rb") as fh:
+            dos = fh.read(64)
+            if len(dos) < 64 or dos[:2] != b"MZ":
+                return None
+            pe_offset = struct.unpack_from("<I", dos, 0x3C)[0]
+            fh.seek(pe_offset)
+            hdr = fh.read(24 + 60)
+            if len(hdr) < 24 + 60 or hdr[:4] != b"PE\x00\x00":
+                return None
+            opt_size = struct.unpack_from("<H", hdr, 20)[0]
+            if opt_size < 60:
+                return None
+            magic = struct.unpack_from("<H", hdr, 24)[0]
+            if magic not in (0x10B, 0x20B):
+                return None
+            size_of_image = struct.unpack_from("<I", hdr, 24 + 56)[0]
+            return size_of_image if size_of_image > 0 else None
+    except OSError:
+        return None
+
+
+def _read_pe_size_of_image(file_path):
+    try:
+        st = os.stat(file_path)
+    except OSError:
+        return None
+    return _read_pe_size_of_image_cached(file_path, st.st_mtime_ns, st.st_size)
+
+
+def _is_windows_trailing_image_page_fp(finding, system_root=None):
+    """Return True iff finding is Patriot's Win11 trailing +X page FP at Base+SizeOfImage."""
+    if not isinstance(finding, dict):
+        return False
+    if finding.get("type") != "peIntegrity":
+        return False
+    details = finding.get("details") or ""
+    if _PE_INTEGRITY_UNALIGNED_MARKER not in details.lower():
+        return False
+
+    mod_info = finding.get("module_information")
+    if not isinstance(mod_info, dict):
+        return False
+    local_path = _resolve_windows_system_binary(mod_info.get("Path"), system_root=system_root)
+    if not local_path:
+        return False
+
+    base_raw = mod_info.get("Base Address")
+    parsed = finding.get("parsed_details") or {}
+    region_addr = parsed.get("region_decimal")
+    if region_addr is None and isinstance(parsed.get("region_address"), str):
+        try:
+            region_addr = int(parsed["region_address"], 16)
+        except ValueError:
+            return False
+    if not isinstance(base_raw, str) or region_addr is None:
+        return False
+    try:
+        base_addr = int(base_raw.strip(), 16)
+    except ValueError:
+        return False
+
+    rva = region_addr - base_addr
+    if rva <= 0:
+        return False
+
+    size_of_image = _read_pe_size_of_image(local_path)
+    if size_of_image is None:
+        return False
+    return rva >= size_of_image
 
 
 class PatriotAnalyzer(BaseSubprocessAnalyzer):
@@ -73,6 +176,27 @@ class PatriotAnalyzer(BaseSubprocessAnalyzer):
             sections['findings'].append(current_finding)
 
         return sections
+
+    def _postprocess_findings(self, findings):
+        if not isinstance(findings, dict):
+            return findings
+        raw_findings = findings.get('findings')
+        if not isinstance(raw_findings, list) or not raw_findings:
+            return findings
+
+        kept = []
+        for item in raw_findings:
+            if _is_windows_trailing_image_page_fp(item):
+                continue
+            item['finding_number'] = len(kept) + 1
+            kept.append(item)
+
+        if len(kept) != len(raw_findings):
+            findings['findings'] = kept
+            scan_summary = findings.setdefault('scan_summary', {})
+            scan_summary['total_findings'] = len(kept)
+
+        return findings
 
     def _absorb_finding_line(self, line, current_finding):
         if line.startswith('Level:'):
