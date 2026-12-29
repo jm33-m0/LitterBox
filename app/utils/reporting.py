@@ -5,7 +5,7 @@ import datetime as dt
 from flask import render_template
 
 from .json_helpers import extract_detection_counts, format_size
-from .risk_analyzer import calculate_risk, get_risk_level
+from .risk_analyzer import assess_detection
 
 
 # AV-killer trio — same set used by holygrail/core.js when highlighting
@@ -77,14 +77,16 @@ def generate_html_report(file_info=None, static_results=None,
     is_process_analysis = pid is not None and not file_info
     analysis_type = 'process' if is_process_analysis else 'file'
 
-    risk_score, risk_factors = calculate_risk(
+    assessment = assess_detection(
         analysis_type=analysis_type,
         file_info=file_info,
         static_results=static_results,
         dynamic_results=dynamic_results,
         edr_results=edr_results,
     )
-    risk_level = get_risk_level(risk_score)
+    risk_score = assessment['score']
+    risk_level = assessment['level']
+    risk_factors = assessment['factors']
 
     detections = {}
     if static_results or dynamic_results:
@@ -108,6 +110,10 @@ def generate_html_report(file_info=None, static_results=None,
         generated_on=dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         is_process_analysis=is_process_analysis,
         risk_score=risk_score,
+        risk_confidence=assessment['confidence'],
+        risk_score_model=assessment['score_model'],
+        risk_threshold=assessment['threshold'],
+        risk_buckets=assessment['buckets'],
         risk_level=risk_level,
         risk_factors=risk_factors,
         detections=detections,

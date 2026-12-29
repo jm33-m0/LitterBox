@@ -94,38 +94,33 @@ class RouteHelpers:
 
     def calculate_and_add_risk(self, data):
         if data['is_pid']:
-            risk_score, risk_factors = risk_analyzer.calculate_risk(
+            risk_data = risk_analyzer.assess_detection(
                 analysis_type='process',
                 dynamic_results=data['dynamic_results'],
             )
         else:
-            # Note: EDR results are intentionally NOT folded in here. The
-            # file_info / results page has tabs only for Static and Dynamic;
-            # EDR is its own analysis type at /analyze/edr/<profile>/<hash>
-            # with its own page, alerts, and Detection-Score contribution.
-            # Keeping the file's score scoped to static+dynamic+PE keeps
-            # the abstraction clean.
-            risk_score, risk_factors = risk_analyzer.calculate_risk(
-                analysis_type='file',
-                file_info=data['file_info'],
-                static_results=data['static_results'],
-                dynamic_results=data['dynamic_results'],
-            )
-
-        risk_level = risk_analyzer.get_risk_level(risk_score)
-
-        risk_data = {
-            'score': risk_score,
-            'level': risk_level,
-            'factors': risk_factors,
-        }
+            filename = (data.get('file_info') or {}).get('original_name', '')
+            if filename.lower().endswith('.sys') and data.get('byovd_results'):
+                risk_data = risk_analyzer.assess_detection(
+                    analysis_type='driver',
+                    file_info=data['file_info'],
+                    byovd_results=data['byovd_results'],
+                )
+            else:
+                risk_data = risk_analyzer.assess_detection(
+                    analysis_type='file',
+                    file_info=data['file_info'],
+                    static_results=data['static_results'],
+                    dynamic_results=data['dynamic_results'],
+                    edr_results=data.get('edr_results'),
+                )
 
         if data['is_pid'] and data['dynamic_results']:
             data['dynamic_results']['risk_assessment'] = risk_data
         elif data['file_info']:
             data['file_info']['risk_assessment'] = risk_data
 
-        return risk_score, risk_level, risk_factors
+        return risk_data['score'], risk_data['level'], risk_data['factors']
 
     def get_detection_counts(self, data):
         results = data['dynamic_results'] or data['static_results'] or {}

@@ -30,10 +30,9 @@ def process_pid_summary(item, item_path, pid_based_summary, logger):
         logger.debug(f"Loaded dynamic analysis results for PID: {pid}")
 
         process_info = dynamic_results.get('moneta', {}).get('findings', {}).get('process_info', {})
-        risk_score, risk_factors = risk_analyzer.calculate_risk(
+        risk_data = risk_analyzer.assess_detection(
             analysis_type='process', dynamic_results=dynamic_results,
         )
-        risk_level = risk_analyzer.get_risk_level(risk_score)
 
         yara_matches = dynamic_results.get('yara', {}).get('matches', [])
         pe_sieve_findings = dynamic_results.get('pe_sieve', {}).get('findings', {})
@@ -47,11 +46,7 @@ def process_pid_summary(item, item_path, pid_based_summary, logger):
             'architecture': process_info.get('arch', 'unknown'),
             'analysis_time': dynamic_results.get('analysis_time', 'unknown'),
             'result_dir_full_path': os.path.abspath(item_path),
-            'risk_assessment': {
-                'score': risk_score,
-                'level': risk_level,
-                'factors': risk_factors,
-            },
+            'risk_assessment': risk_data,
             'analysis_summary': {
                 'yara': {
                     'total_findings': len(yara_matches),
@@ -116,7 +111,7 @@ def process_file_summary(item, item_path, file_based_summary, logger):
                 byovd_results = json_helpers.load_json_file(byovd_path)
                 logger.debug(f"Loaded BYOVD analysis results for driver: {item}")
 
-            risk_score, risk_factors = risk_analyzer.calculate_risk(
+            risk_data = risk_analyzer.assess_detection(
                 analysis_type='driver',
                 file_info=file_info,
                 byovd_results=byovd_results,
@@ -153,14 +148,13 @@ def process_file_summary(item, item_path, file_based_summary, logger):
             has_dynamic_analysis = os.path.exists(dynamic_path)
             has_edr_analysis = bool(edr_results)
 
-            risk_score, risk_factors = risk_analyzer.calculate_risk(
+            risk_data = risk_analyzer.assess_detection(
                 analysis_type='file',
                 file_info=file_info,
                 static_results=static_results,
                 dynamic_results=dynamic_results,
+                edr_results=edr_results or None,
             )
-
-        risk_level = risk_analyzer.get_risk_level(risk_score)
 
         # Collapse the per-profile EDR runs into a small list the UI can
         # show in the status column without loading the full JSON. Each
@@ -194,11 +188,7 @@ def process_file_summary(item, item_path, file_based_summary, logger):
             'has_dynamic_analysis': has_dynamic_analysis,
             'has_edr_analysis': has_edr_analysis if not is_driver else False,
             'edr_runs': edr_runs,
-            'risk_assessment': {
-                'score': risk_score,
-                'level': risk_level,
-                'factors': risk_factors,
-            },
+            'risk_assessment': risk_data,
         }
         file_based_summary[item] = result
         # Persist for the next dashboard load — saves the 4-6 disk

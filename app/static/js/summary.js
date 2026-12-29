@@ -76,6 +76,20 @@ async function loadFiles() {
     }
 }
 
+function riskConfidence(ra) {
+    if (!ra) return 0;
+    if (typeof ra.confidence === 'number') return ra.confidence;
+    if (typeof ra.score === 'number') return ra.score / 100;
+    return 0;
+}
+
+function confidenceLevel(conf) {
+    if (conf >= 0.75) return 'Critical';
+    if (conf >= 0.45) return 'High';
+    if (conf >= 0.05) return 'Medium';
+    return 'Low';
+}
+
 // File (payload) functions
 function updateStats() {
     elements.totalFiles.textContent = files.length;
@@ -83,35 +97,20 @@ function updateStats() {
     const totalBytes = files.reduce((sum, file) => sum + (file.file_size || 0), 0);
     elements.storageUsed.textContent = formatFileSize(totalBytes);
     
-    const filesWithRisk = files.filter(f => f.risk_assessment && f.risk_assessment.score !== undefined);
+    const filesWithRisk = files.filter(f => f.risk_assessment && (f.risk_assessment.confidence !== undefined || f.risk_assessment.score !== undefined));
     
     if (filesWithRisk.length > 0) {
-        const avgRiskScore = filesWithRisk.reduce((sum, file) => 
-            sum + file.risk_assessment.score, 0) / filesWithRisk.length;
-        
-        let riskText, riskClass;
-        
-        if (avgRiskScore >= 75) {
-            riskText = 'Critical';
-            riskClass = 'bg-red-500/15 text-red-300 border border-red-500/30';
-        } else if (avgRiskScore >= 50) {
-            riskText = 'High';
-            riskClass = 'bg-orange-500/15 text-orange-300 border border-orange-500/30';
-        } else if (avgRiskScore >= 25) {
-            riskText = 'Medium';
-            riskClass = 'bg-yellow-500/15 text-yellow-300 border border-yellow-500/30';
-        } else {
-            riskText = 'Low';
-            riskClass = 'bg-green-500/15 text-green-300 border border-green-500/30';
-        }
+        const avgConf = filesWithRisk.reduce((sum, file) => 
+            sum + riskConfidence(file.risk_assessment), 0) / filesWithRisk.length;
+        const riskText = confidenceLevel(avgConf);
 
         elements.averageRisk.textContent = `${riskText} Detection`;
-        elements.averageRisk.className = 'px-2 py-1 text-sm rounded-lg inline-flex items-center justify-center font-medium ' + riskClass;
-        elements.averageEntropy.textContent = `Detection Score: ${avgRiskScore.toFixed(1)}%`;
+        elements.averageRisk.className = `lb-tag ${riskText.toLowerCase()}`;
+        elements.averageEntropy.textContent = `Avg Score: ${avgConf.toFixed(3)}`;
     } else {
         elements.averageRisk.textContent = '-';
-        elements.averageRisk.className = 'px-2 py-1 text-sm rounded-lg inline-flex items-center justify-center font-medium bg-gray-500/15 text-gray-400 border border-gray-500/30';
-        elements.averageEntropy.textContent = 'Detection Score: -';
+        elements.averageRisk.className = 'lb-tag muted';
+        elements.averageEntropy.textContent = 'Avg Score: -';
     }
 }
 
@@ -132,18 +131,16 @@ function renderFiles() {
         const entropyEl = row.querySelector('[data-field="fileEntropy"]');
         
         if (file.risk_assessment) {
-            const { level, score, factors } = file.risk_assessment;
-            riskEl.textContent = `${level} (${score}%)`;
-            // Use the design-system severity tag — the dynamic Tailwind
-            // classes weren't getting picked up by the JIT scanner (only
-            // template files are scanned, not JS) so `text-orange-300`
-            // etc. were missing from the compiled CSS, leaving the badge
-            // unstyled white. .lb-tag.<level> is defined globally with
-            // the right severity colors from --lb-sev-*.
+            const { level, factors, score_model } = file.risk_assessment;
+            const conf = riskConfidence(file.risk_assessment);
+            riskEl.textContent = `${level} (${conf.toFixed(3)})`;
             riskEl.className = `lb-tag ${(level || 'muted').toLowerCase()}`;
 
+            const modelTag = score_model ? `[${score_model}]` : '';
             if (factors && factors.length > 0) {
-                entropyEl.textContent = factors[0];
+                entropyEl.textContent = modelTag ? `${modelTag} ${factors[0]}` : factors[0];
+            } else {
+                entropyEl.textContent = modelTag;
             }
         } else {
             riskEl.textContent = 'Unknown';
@@ -281,7 +278,7 @@ function updateProcessStats() {
     elements.totalProcesses.textContent = processes.length;
     
     const highRiskCount = processes.filter(p => 
-        p.risk_assessment && p.risk_assessment.score >= 75
+        p.risk_assessment && riskConfidence(p.risk_assessment) >= 0.45
     ).length;
     
     if (elements.highRiskProcesses) {
@@ -289,30 +286,16 @@ function updateProcessStats() {
     }
     
     const processesWithRisk = processes.filter(p => 
-        p.risk_assessment && p.risk_assessment.score !== undefined
+        p.risk_assessment && (p.risk_assessment.confidence !== undefined || p.risk_assessment.score !== undefined)
     );
     
     if (elements.processAverageRisk && processesWithRisk.length > 0) {
-        const avgRiskScore = processesWithRisk.reduce((sum, process) => 
-            sum + process.risk_assessment.score, 0) / processesWithRisk.length;
-        
-        let riskText, riskClass;
-        if (avgRiskScore >= 75) {
-            riskText = 'Critical';
-            riskClass = 'bg-red-500/15 text-red-300 border border-red-500/30';
-        } else if (avgRiskScore >= 50) {
-            riskText = 'High';
-            riskClass = 'bg-orange-500/15 text-orange-300 border border-orange-500/30';
-        } else if (avgRiskScore >= 25) {
-            riskText = 'Medium';
-            riskClass = 'bg-yellow-500/15 text-yellow-300 border border-yellow-500/30';
-        } else {
-            riskText = 'Low';
-            riskClass = 'bg-green-500/15 text-green-300 border border-green-500/30';
-        }
+        const avgConf = processesWithRisk.reduce((sum, process) => 
+            sum + riskConfidence(process.risk_assessment), 0) / processesWithRisk.length;
+        const riskText = confidenceLevel(avgConf);
 
-        elements.processAverageRisk.textContent = `${riskText} (${avgRiskScore.toFixed(1)}%)`;
-        elements.processAverageRisk.className = 'px-2 py-1 text-sm rounded-lg inline-flex items-center justify-center font-medium ' + riskClass;
+        elements.processAverageRisk.textContent = `${riskText} (${avgConf.toFixed(3)})`;
+        elements.processAverageRisk.className = `lb-tag ${riskText.toLowerCase()}`;
     }
 }
 
@@ -339,19 +322,10 @@ function renderProcesses() {
         
         const riskEl = row.querySelector('[data-field="processRisk"]');
         if (riskEl && process.risk_assessment) {
-            const { level, score } = process.risk_assessment;
-            riskEl.textContent = `${level} (${score}%)`;
-            riskEl.className = 'px-3 py-1 text-xs rounded-lg inline-flex items-center justify-center font-medium';
-            
-            if (score >= 75) {
-                riskEl.className += ' bg-red-500/15 text-red-300 border border-red-500/30';
-            } else if (score >= 50) {
-                riskEl.className += ' bg-orange-500/15 text-orange-300 border border-orange-500/30';
-            } else if (score >= 25) {
-                riskEl.className += ' bg-yellow-500/15 text-yellow-300 border border-yellow-500/30';
-            } else {
-                riskEl.className += ' bg-green-500/15 text-green-300 border border-green-500/30';
-            }
+            const { level } = process.risk_assessment;
+            const conf = riskConfidence(process.risk_assessment);
+            riskEl.textContent = `${level} (${conf.toFixed(3)})`;
+            riskEl.className = `lb-tag ${(level || 'muted').toLowerCase()}`;
         }
         
         const timeEl = row.querySelector('[data-field="processArch"]');
@@ -399,7 +373,7 @@ function sortFiles(files) {
             case 'size':
                 return (b.file_size || 0) - (a.file_size || 0);
             case 'risk':
-                return ((b.risk_assessment?.score || 0) - (a.risk_assessment?.score || 0));
+                return riskConfidence(b.risk_assessment) - riskConfidence(a.risk_assessment);
             default:
                 return 0;
         }

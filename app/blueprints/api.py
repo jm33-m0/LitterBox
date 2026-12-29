@@ -182,13 +182,26 @@ def api_risk_assessment(target):
         return jsonify({'error': error_msg}), 404
 
     risk_score, risk_level, risk_factors = deps.helpers.calculate_and_add_risk(data)
+    risk_data = (
+        (data.get('dynamic_results') or {}).get('risk_assessment')
+        if data['is_pid']
+        else (data.get('file_info') or {}).get('risk_assessment')
+    ) or {}
     app.logger.debug(
-        f"Risk assessment calculated - score={risk_score}, level={risk_level}"
+        f"Risk assessment calculated - score={risk_score}, "
+        f"confidence={risk_data.get('confidence')}, "
+        f"model={risk_data.get('score_model')}, level={risk_level}"
     )
     return jsonify({
         'risk_score': risk_score,
         'risk_level': risk_level,
         'risk_factors': risk_factors,
+        'confidence': risk_data.get('confidence', round(risk_score / 100.0, 3)),
+        'score_model': risk_data.get('score_model', 'clean'),
+        'threshold': risk_data.get('threshold', 0.0),
+        'detection_score': risk_data.get('detection_score', 0.0),
+        'hygiene_score': risk_data.get('hygiene_score', 0.0),
+        'buckets': risk_data.get('buckets', []),
     })
 
 

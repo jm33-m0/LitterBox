@@ -41,6 +41,7 @@ _EDR_PREFIX = 'edr_'
 _EDR_SUFFIX = '_results.json'
 
 CACHE_FILE = '_summary_cache.json'
+CACHE_VERSION = 2
 
 
 def get_cached(item_path: str) -> Optional[dict]:
@@ -57,6 +58,9 @@ def get_cached(item_path: str) -> Optional[dict]:
         logger.debug(f"Summary cache read failed for {item_path}: {exc}")
         return None
 
+    if cached.get('_version') != CACHE_VERSION:
+        return None
+
     saved_sources = cached.get('_sources') or {}
     if saved_sources != _source_mtimes(item_path):
         return None
@@ -71,6 +75,7 @@ def store(item_path: str, summary: dict) -> None:
     slow path on the next read."""
     cache_path = os.path.join(item_path, CACHE_FILE)
     payload = {
+        '_version': CACHE_VERSION,
         '_sources': _source_mtimes(item_path),
         'summary': summary,
     }

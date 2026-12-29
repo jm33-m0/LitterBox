@@ -1,9 +1,111 @@
 # app/utils/risk_analyzer.py
-"""Risk scoring for file, process, and BYOVD driver analyses."""
+"""Detection confidence scoring for file, process, and BYOVD driver analyses.
+
+For file and process analyses, this implements the normalized [0, 1)
+severity-anchored Noisy-OR scoring model used by the detection harness:
+
+  1. Endpoint ML classifier probability (e.g. Elastic ``endpointpe-v4-model``)
+     when an EDR alert carries a malware classification score > 0.
+  2. ``findings/detection``: active runtime, EDR, AV (CheckPLZ), dynamic YARA,
+     memory scanner (HSB, Moneta, Patriot, PE-Sieve), and RedEdr telemetry
+     findings combined across independent sensor buckets via Noisy-OR, with
+     cross-analyzer memory region deduplication by canonical hex base address.
+  3. ``findings/hygiene``: static hygiene findings (static YARA, PE checksum,
+     suspicious imports, high-entropy sections, PE notes) used only when no
+     endpoint ML verdict or active detection fired.
+
+BYOVD driver (``.sys``) analyses retain their 0-100 exploitation-potential
+scale.
+"""
+
+import math
+import os
+import re
+
+
+# ---------------------------------------------------------------------------
+# Noisy-OR model constants
+# ---------------------------------------------------------------------------
+
+SCORE_MODEL_FINDINGS_DETECTION = 'findings/detection'
+SCORE_MODEL_FINDINGS_HYGIENE = 'findings/hygiene'
+SCORE_MODEL_CLEAN = 'clean'
+
+FINDINGS_EXTRA_WEIGHT_SCALE = 8.0
+
+SEVERITY_WEIGHTS = {
+    'critical': 10.0,
+    'high': 4.0,
+    'medium': 1.5,
+    'low': 0.5,
+}
+
+# (anchor, ceiling) per maximum severity in a sensor bucket.
+SEVERITY_BANDS = (
+    (10.0, 0.80, 0.92),  # critical
+    (4.0, 0.45, 0.72),   # high
+    (1.5, 0.05, 0.35),   # medium
+    (0.0, 0.02, 0.05),   # low
+)
+
+_SEVERITY_RANK = {
+    'critical': 0,
+    'high': 1,
+    'medium': 2,
+    'low': 3,
+    'info': 4,
+}
+
+_ELASTIC_HARNESS_CLEANUP_RULE = 'process termination followed by deletion'
+
+_PE_SIEVE_COUNTER_NAMES = (
+    'implanted_shc',
+    'implanted_pe',
+    'implanted',
+    'replaced',
+    'hdrs_modified',
+    'hooked',
+    'iat_hooks',
+    'total_suspicious',
+)
+
+_MONETA_COUNTER_NAMES = (
+    'total_private_rwx',
+    'total_modified_code',
+    'total_heap_executable',
+    'total_modified_pe_header',
+    'total_private_rx',
+    'total_inconsistent_x',
+    'total_missing_peb',
+    'total_mismatching_peb',
+    'total_threads_non_image',
+)
+
+_CLEAN_CHECKPLZ_VALUES = {
+    '', 'clean', 'none', 'false', 'null', 'n/a', 'no', '0',
+}
+
+_SYSTEM_PATH_PREFIXES = (
+    'c:\\windows\\',
+    '\\windows\\',
+    '\\systemroot\\',
+    '\\device\\harddiskvolume',
+)
+
+_SYSTEM_DIR_MARKERS = (
+    '\\windows\\system32\\',
+    '\\windows\\syswow64\\',
+    '\\windows\\winsxs\\',
+    '\\windows\\microsoft.net\\',
+    '\\program files\\windows defender\\',
+    '\\programdata\\microsoft\\windows defender\\',
+)
+
+_REGION_HEADER_RE = re.compile(r'^(?:0x)?([0-9a-fA-F]+)\s*:\s*(?:0x)?([0-9a-fA-F]+)$')
 
 
 class RiskCalculator:
-    """YARA + PE risk aggregation with severity weighting."""
+    """Legacy YARA + PE risk helpers retained for direct callers."""
 
     SEVERITY_WEIGHTS = {
         'CRITICAL': 100,
@@ -26,20 +128,18 @@ class RiskCalculator:
         if not matches:
             return 0, None
 
-        max_severity_score = 0
         severity_counts = {level: 0 for level in cls.SEVERITY_WEIGHTS}
 
         for match in matches:
-            meta = match.get('metadata', {})
+            meta = match.get('metadata') or match.get('meta') or {}
             severity = meta.get('severity', 'MEDIUM')
 
             if isinstance(severity, int):
                 severity = cls.NUMERIC_SEVERITY_MAP.get(severity, 'MEDIUM')
-            severity = severity.upper()
+            severity = str(severity).upper()
 
             if severity in cls.SEVERITY_WEIGHTS:
                 severity_counts[severity] += 1
-                max_severity_score = max(max_severity_score, cls.SEVERITY_WEIGHTS[severity])
 
         total_score = 0
         risk_factors = []
@@ -47,9 +147,10 @@ class RiskCalculator:
         for severity, count in severity_counts.items():
             if count > 0:
                 severity_score = cls.SEVERITY_WEIGHTS[severity]
-
                 if count > 1:
-                    additional_score = sum(severity_score * (0.5 ** i) for i in range(1, count))
+                    additional_score = sum(
+                        severity_score * (0.5 ** i) for i in range(1, count)
+                    )
                     total_score += severity_score + additional_score
                 else:
                     total_score += severity_score
@@ -64,62 +165,11 @@ class RiskCalculator:
 
     @classmethod
     def calculate_pe_risk(cls, pe_info):
-        pe_risk = 0
-        risk_factors = []
-
-        high_entropy_sections = 0
-        very_high_entropy_sections = 0
-        for section in pe_info.get('sections', []):
-            entropy = section.get('entropy', 0)
-            if entropy > 7.5:
-                very_high_entropy_sections += 1
-                risk_factors.append(
-                    f"Critical entropy in section {section.get('name', 'UNKNOWN')}: {entropy:.2f}"
-                )
-            elif entropy > 7.0:
-                high_entropy_sections += 1
-                risk_factors.append(
-                    f"High entropy in section {section.get('name', 'UNKNOWN')}: {entropy:.2f}"
-                )
-
-        pe_risk += min(high_entropy_sections * 10 + very_high_entropy_sections * 20, 40)
-
-        suspicious_imports = pe_info.get('suspicious_imports', [])
-        if suspicious_imports:
-            critical_functions = {
-                'createremotethread', 'virtualallocex', 'writeprocessmemory',
-                'ntmapviewofsection', 'zwmapviewofsection',
-            }
-            high_risk_functions = {
-                'loadlibrarya', 'loadlibraryw', 'getprocaddress',
-                'openprocess', 'virtualallocexnuma',
-            }
-
-            critical_imports = sum(
-                1 for imp in suspicious_imports
-                if imp.get('function', '').lower() in critical_functions
-            )
-            high_risk_imports = sum(
-                1 for imp in suspicious_imports
-                if imp.get('function', '').lower() in high_risk_functions
-            )
-
-            pe_risk += min(critical_imports * 15 + high_risk_imports * 8, 30)
-            if critical_imports > 0 or high_risk_imports > 0:
-                risk_factors.append(
-                    f"{critical_imports} critical process manipulation and "
-                    f"{high_risk_imports} sensitive dynamic loading imports observed"
-                )
-
-        if pe_info.get('checksum_info'):
-            checksum = pe_info['checksum_info']
-            if checksum.get('stored_checksum') != checksum.get('calculated_checksum'):
-                build_with = checksum.get('build_with')
-                if build_with not in ['go', 'rust']:
-                    pe_risk += 25
-                    risk_factors.append("PE checksum mismatch observed")
-
-        return pe_risk, risk_factors
+        assessment = assess_detection(
+            analysis_type='file',
+            file_info={'pe_info': pe_info} if pe_info else None,
+        )
+        return assessment['score'], assessment['factors']
 
 
 def calculate_yara_risk(matches):
@@ -127,16 +177,35 @@ def calculate_yara_risk(matches):
     return RiskCalculator.calculate_yara_risk(matches)
 
 
+def get_confidence_level(confidence):
+    """Map a normalized [0, 1] detection confidence to a severity band.
+
+    Thresholds align with the Noisy-OR severity anchors:
+      - >= 0.75: Critical (critical anchor = 0.80)
+      - >= 0.45: High     (high anchor = 0.45)
+      - >= 0.05: Medium   (medium anchor = 0.05)
+      - <  0.05: Low      (low-only or clean)
+    """
+    try:
+        val = float(confidence or 0.0)
+    except (TypeError, ValueError):
+        val = 0.0
+    if val >= 0.75:
+        return 'Critical'
+    if val >= 0.45:
+        return 'High'
+    if val >= 0.05:
+        return 'Medium'
+    return 'Low'
+
+
 def get_risk_level(risk_score):
-    """Convert numerical risk score to a categorical risk level."""
-    if risk_score >= 75:
-        return "Critical"
-    elif risk_score >= 50:
-        return "High"
-    elif risk_score >= 25:
-        return "Medium"
-    else:
-        return "Low"
+    """Convert a 0-100 score (confidence * 100) to a categorical level."""
+    try:
+        val = float(risk_score or 0.0)
+    except (TypeError, ValueError):
+        val = 0.0
+    return get_confidence_level(val / 100.0)
 
 
 def get_entropy_risk_level(entropy):
@@ -148,61 +217,1231 @@ def get_entropy_risk_level(entropy):
     return 'Low'
 
 
-def calculate_risk(analysis_type='process', file_info=None,
-                   static_results=None, dynamic_results=None,
-                   byovd_results=None, edr_results=None):
-    """Unified risk calculation for file, process, and driver analyses.
+# ---------------------------------------------------------------------------
+# Public assessment entry points
+# ---------------------------------------------------------------------------
 
-    `edr_results` is a dict keyed by profile name → orchestrator findings
-    (see app/analyzers/edr/elastic_edr_analyzer.py). When non-empty, the
-    file's score gains a contribution scaled by the most severe alert any
-    profile raised. The contribution is additive (not weighted) — high-
-    severity EDR alerts are a strong runtime signal that should bump the
-    score regardless of what static/dynamic found.
+
+def assess_detection(analysis_type='process', file_info=None,
+                     static_results=None, dynamic_results=None,
+                     byovd_results=None, edr_results=None):
+    """Compute the unified detection assessment dict for a file, process, or driver.
+
+    Returns a dictionary containing:
+      - ``confidence``: normalized [0, 1] score (rounded to 3 decimals)
+      - ``score``: 0-100 percentage scale (``round(confidence * 100, 1)``)
+      - ``score_model``: ``endpointpe-...``, ``findings/detection``,
+        ``findings/hygiene``, ``byovd``, or ``clean``
+      - ``threshold``: ML classifier threshold if applicable, else ``0.0``
+      - ``level``: ``Critical`` / ``High`` / ``Medium`` / ``Low``
+      - ``detection_score``: normalized ``findings/detection`` confidence
+      - ``hygiene_score``: normalized ``findings/hygiene`` confidence
+      - ``buckets``: per-sensor Noisy-OR breakdown sorted by descending confidence
+      - ``factors``: concise human-readable explanations
     """
-    risk_score = 0
-    risk_factors = []
-
     if analysis_type == 'driver':
         if byovd_results:
             byovd_risk, byovd_factors = _calculate_byovd_risk(byovd_results)
-            risk_factors.extend([f"BYOVD: {factor}" for factor in byovd_factors])
-            final_score = round(min(max(byovd_risk, 0), 100), 2)
-            return final_score, risk_factors
-        else:
-            return 0, ["No BYOVD analysis available"]
+            score = round(min(max(byovd_risk, 0), 100), 1)
+            conf = round(score / 100.0, 3)
+            return {
+                'score': score,
+                'confidence': conf,
+                'score_model': 'byovd',
+                'threshold': 0.0,
+                'level': get_risk_level(score),
+                'detection_score': conf,
+                'hygiene_score': 0.0,
+                'buckets': [],
+                'factors': [f"BYOVD: {factor}" for factor in byovd_factors],
+            }
+        return {
+            'score': 0.0,
+            'confidence': 0.0,
+            'score_model': 'byovd',
+            'threshold': 0.0,
+            'level': 'Low',
+            'detection_score': 0.0,
+            'hygiene_score': 0.0,
+            'buckets': [],
+            'factors': ['No BYOVD analysis available'],
+        }
 
-    weights = {
-        'file': {'pe_info': 0.10, 'static': 0.50, 'dynamic': 0.40},
-        'process': {'dynamic': 1.0},
-    }[analysis_type]
+    # 1. Endpoint ML classifier verdict takes top priority when present.
+    ml_model, ml_score, ml_threshold, ml_profile = _extract_edr_malware_verdict(
+        edr_results
+    )
 
-    if analysis_type == 'file' and file_info and file_info.get('pe_info'):
-        pe_risk, pe_factors = RiskCalculator.calculate_pe_risk(file_info['pe_info'])
-        risk_factors.extend(pe_factors)
-        risk_score += (pe_risk / 100) * weights['pe_info'] * 100
+    # 2. Collect structured findings across all available sources.
+    det_findings = []
+    hyg_findings = []
+
+    if edr_results:
+        det_findings.extend(_extract_edr_findings(edr_results))
 
     if analysis_type == 'file' and static_results:
-        static_risk, static_factors = _calculate_static_risk(static_results)
-        risk_factors.extend([f"Static: {factor}" for factor in static_factors])
-        risk_score += (static_risk / 100) * weights['static'] * 100
+        s_det, s_hyg = _extract_static_findings(static_results)
+        det_findings.extend(s_det)
+        hyg_findings.extend(s_hyg)
 
-    if analysis_type in ['file', 'process'] and dynamic_results:
-        dynamic_risk, dynamic_factors = _calculate_dynamic_risk(dynamic_results, analysis_type)
-        risk_factors.extend([f"Dynamic: {factor}" for factor in dynamic_factors])
-        risk_score += (dynamic_risk / 100) * weights['dynamic'] * 100
+    if dynamic_results:
+        det_findings.extend(_extract_dynamic_findings(dynamic_results, file_info))
 
-    # EDR runs (Elastic Defend, etc.) feed in as a separate signal — they
-    # involve actually executing the binary on a real EDR-instrumented host,
-    # which is a stronger ground truth than any local heuristic.
-    if analysis_type == 'file' and edr_results:
-        edr_score, edr_factors = _calculate_edr_risk(edr_results)
-        risk_factors.extend([f"EDR: {factor}" for factor in edr_factors])
-        risk_score += edr_score
+    if analysis_type == 'file' and file_info and file_info.get('pe_info'):
+        hyg_findings.extend(_extract_pe_info_findings(file_info['pe_info']))
 
-    risk_score = _normalize_risk_score(risk_score, analysis_type, dynamic_results, risk_factors)
+    det_conf, det_buckets = _score_findings(det_findings, is_detection=True)
+    hyg_conf, hyg_buckets = _score_findings(hyg_findings, is_detection=False)
 
-    return round(min(max(risk_score, 0), 100), 2), risk_factors
+    if ml_score > 0:
+        confidence = min(max(ml_score, 0.0), 1.0)
+        score_model = ml_model
+        threshold = round(ml_threshold, 3) if ml_threshold > 0 else 0.0
+        active_buckets = det_buckets
+        factors = _format_ml_factors(
+            ml_profile, ml_model, confidence, threshold, det_buckets
+        )
+    elif det_conf > 0:
+        confidence = det_conf
+        score_model = SCORE_MODEL_FINDINGS_DETECTION
+        threshold = 0.0
+        active_buckets = det_buckets
+        factors = _format_bucket_factors(det_buckets, is_detection=True)
+    elif hyg_conf > 0:
+        confidence = hyg_conf
+        score_model = SCORE_MODEL_FINDINGS_HYGIENE
+        threshold = 0.0
+        active_buckets = hyg_buckets
+        factors = _format_bucket_factors(hyg_buckets, is_detection=False)
+    else:
+        confidence = 0.0
+        score_model = SCORE_MODEL_CLEAN
+        threshold = 0.0
+        active_buckets = []
+        factors = []
+
+    conf_rounded = round(confidence, 3)
+    score_pct = round(confidence * 100.0, 1)
+
+    return {
+        'score': score_pct,
+        'confidence': conf_rounded,
+        'score_model': score_model,
+        'threshold': threshold,
+        'level': get_confidence_level(conf_rounded),
+        'detection_score': round(det_conf, 3),
+        'hygiene_score': round(hyg_conf, 3),
+        'buckets': active_buckets,
+        'factors': factors,
+    }
+
+
+def calculate_risk(analysis_type='process', file_info=None,
+                   static_results=None, dynamic_results=None,
+                   byovd_results=None, edr_results=None):
+    """Backwards-compatible wrapper returning ``(score_0_100, factors)``."""
+    assessment = assess_detection(
+        analysis_type=analysis_type,
+        file_info=file_info,
+        static_results=static_results,
+        dynamic_results=dynamic_results,
+        byovd_results=byovd_results,
+        edr_results=edr_results,
+    )
+    return assessment['score'], assessment['factors']
+
+
+# ---------------------------------------------------------------------------
+# Noisy-OR core
+# ---------------------------------------------------------------------------
+
+
+def _normalize_severity(level):
+    if level is None:
+        return ''
+    if isinstance(level, bool):
+        return ''
+    if isinstance(level, (int, float)):
+        num = int(level)
+        if num >= 90:
+            return 'critical'
+        if num >= 70:
+            return 'high'
+        if num >= 40:
+            return 'medium'
+        if num > 0:
+            return 'low'
+        return ''
+    text = str(level).strip().lower()
+    if text in ('critical',):
+        return 'critical'
+    if text in ('high', 'malicious', 'severe', '100', '80'):
+        return 'high'
+    if text in ('medium', 'mid', 'moderate', 'suspect', 'suspicious', '50'):
+        return 'medium'
+    if text in ('low', 'minor', '20', '5'):
+        return 'low'
+    if text in ('info', 'informational'):
+        return 'info'
+    return ''
+
+
+def _normalize_hex_key(value):
+    if value is None:
+        return ''
+    if isinstance(value, int):
+        return format(value, 'x') if value > 0 else ''
+    cleaned = str(value).strip().lower()
+    if cleaned.startswith('0x'):
+        cleaned = cleaned[2:]
+    if not cleaned:
+        return ''
+    try:
+        parsed = int(cleaned, 16)
+    except ValueError:
+        return ''
+    if parsed <= 0:
+        return ''
+    return format(parsed, 'x')
+
+
+def _slug_rule(value):
+    out = []
+    dash = True
+    for ch in str(value or '').strip():
+        if 'A' <= ch <= 'Z':
+            if not dash:
+                out.append('-')
+            out.append(ch.lower())
+            dash = False
+        elif ('a' <= ch <= 'z') or ('0' <= ch <= '9'):
+            out.append(ch)
+            dash = False
+        else:
+            if not dash:
+                out.append('-')
+                dash = True
+    return ''.join(out).strip('-') or 'finding'
+
+
+def _normalize_bucket_name(name):
+    name = str(name or '').strip().lower()
+    if name in ('pe-sieve', 'pe_sieve'):
+        return 'pe_sieve'
+    if name in ('pe-info', 'pe_info', 'pe'):
+        return 'pe-info'
+    return name or 'telemetry'
+
+
+def _severity_band(max_weight):
+    for threshold, anchor, ceiling in SEVERITY_BANDS:
+        if threshold > 0 and max_weight >= threshold:
+            return anchor, ceiling
+        if threshold == 0 and max_weight > 0:
+            return anchor, ceiling
+    return 0.0, 0.0
+
+
+def _bucket_confidence(raw_weight, max_weight):
+    anchor, ceiling = _severity_band(max_weight)
+    if anchor <= 0:
+        return 0.0
+    extra = raw_weight - max_weight
+    if extra <= 0:
+        return anchor
+    return anchor + (ceiling - anchor) * (
+        1.0 - math.exp(-extra / FINDINGS_EXTRA_WEIGHT_SCALE)
+    )
+
+
+def _weight_to_severity(weight):
+    if weight >= 10.0:
+        return 'critical'
+    if weight >= 4.0:
+        return 'high'
+    if weight >= 1.5:
+        return 'medium'
+    if weight > 0:
+        return 'low'
+    return 'info'
+
+
+def _score_findings(findings, is_detection=True):
+    """Deduplicate findings, compute per-bucket confidence, and combine via Noisy-OR."""
+    dedup = {}
+    for idx, f in enumerate(findings):
+        rule = str(f.get('rule') or '').strip().lower()
+        if rule == 'elastic/process-termination-followed-by-deletion':
+            continue
+        severity = _normalize_severity(f.get('severity'))
+        weight = SEVERITY_WEIGHTS.get(severity, 0.0)
+        if weight <= 0:
+            continue
+
+        bucket = _normalize_bucket_name(f.get('tool'))
+        region = _normalize_hex_key(f.get('region_base')) if is_detection else ''
+        if is_detection and region:
+            key = f'region:{region}'
+            resolved_bucket = 'memory'
+        else:
+            indicator = str(f.get('indicator') or '').strip().lower()
+            clean_rule = rule[6:] if rule.startswith('falco/') else rule
+            if not clean_rule and not indicator:
+                key = f'anon:{idx}'
+            else:
+                key = f'{bucket}|{clean_rule}|{indicator}'
+            resolved_bucket = bucket
+
+        existing = dedup.get(key)
+        if existing is not None:
+            if weight > existing['weight']:
+                existing['weight'] = weight
+                existing['severity'] = severity
+                if f.get('label'):
+                    existing['label'] = f['label']
+            source_tool = _normalize_bucket_name(f.get('tool'))
+            if source_tool and source_tool not in existing['tools']:
+                existing['tools'].append(source_tool)
+        else:
+            source_tool = _normalize_bucket_name(f.get('tool'))
+            dedup[key] = {
+                'bucket': resolved_bucket,
+                'weight': weight,
+                'severity': severity,
+                'stage': f.get('stage') or 'dynamic',
+                'label': f.get('label') or f.get('indicator') or rule,
+                'tools': [source_tool] if source_tool else [],
+            }
+
+    if not dedup:
+        return 0.0, []
+
+    buckets = {}
+    for entry in dedup.values():
+        bname = entry['bucket']
+        acc = buckets.get(bname)
+        if acc is None:
+            acc = {
+                'bucket': bname,
+                'raw_weight': 0.0,
+                'max_weight': 0.0,
+                'count': 0,
+                'severities': {'critical': 0, 'high': 0, 'medium': 0, 'low': 0},
+                'stages': set(),
+                'tools': [],
+                'highlights': [],
+            }
+            buckets[bname] = acc
+        acc['raw_weight'] += entry['weight']
+        if entry['weight'] > acc['max_weight']:
+            acc['max_weight'] = entry['weight']
+        acc['count'] += 1
+        acc['severities'][entry['severity']] = (
+            acc['severities'].get(entry['severity'], 0) + 1
+        )
+        acc['stages'].add(entry['stage'])
+        for t in entry['tools']:
+            if t not in acc['tools']:
+                acc['tools'].append(t)
+        acc['highlights'].append((entry['weight'], entry['label']))
+
+    survive = 1.0
+    bucket_summaries = []
+    for bname in sorted(buckets.keys()):
+        acc = buckets[bname]
+        conf = _bucket_confidence(acc['raw_weight'], acc['max_weight'])
+        survive *= (1.0 - conf)
+        # Keep top 3 unique highlight labels by severity weight.
+        acc['highlights'].sort(key=lambda item: (-item[0], str(item[1])))
+        top_labels = []
+        for _, lbl in acc['highlights']:
+            text = str(lbl or '').strip()
+            if text and text not in top_labels:
+                top_labels.append(text)
+            if len(top_labels) >= 3:
+                break
+
+        stage_label = 'Dynamic'
+        if 'edr' in acc['stages']:
+            stage_label = 'EDR'
+        elif 'static' in acc['stages'] and 'dynamic' not in acc['stages']:
+            stage_label = 'Static'
+
+        bucket_summaries.append({
+            'bucket': bname,
+            'confidence': round(conf, 3),
+            'raw_weight': round(acc['raw_weight'], 2),
+            'max_severity': _weight_to_severity(acc['max_weight']),
+            'count': acc['count'],
+            'severities': {
+                k: v for k, v in acc['severities'].items() if v > 0
+            },
+            'stage': stage_label,
+            'tools': acc['tools'],
+            'highlights': top_labels,
+        })
+
+    bucket_summaries.sort(key=lambda b: (-b['confidence'], b['bucket']))
+    return 1.0 - survive, bucket_summaries
+
+
+def _format_sev_counts(severities):
+    parts = []
+    for sev in ('critical', 'high', 'medium', 'low'):
+        cnt = severities.get(sev, 0)
+        if cnt:
+            parts.append(f'{cnt} {sev}')
+    return ', '.join(parts)
+
+
+def _format_bucket_factors(buckets, is_detection=True):
+    factors = []
+    for b in buckets:
+        prefix = b['stage'] if is_detection else 'Hygiene'
+        sev_summary = _format_sev_counts(b['severities'])
+        detail = ', '.join(b['highlights'])
+        if b['bucket'] == 'memory' and b.get('tools'):
+            scanners = '/'.join(b['tools'])
+            factors.append(
+                f"{prefix}: [memory] {b['confidence']:.3f} ({sev_summary} across {scanners})"
+            )
+        elif detail:
+            factors.append(
+                f"{prefix}: [{b['bucket']}] {b['confidence']:.3f} ({sev_summary} — {detail})"
+            )
+        else:
+            factors.append(
+                f"{prefix}: [{b['bucket']}] {b['confidence']:.3f} ({sev_summary})"
+            )
+    return factors
+
+
+def _format_ml_factors(profile, ml_model, score, threshold, det_buckets):
+    if threshold > 0:
+        header = (
+            f"EDR: [{profile}] {score:.3f} ({ml_model}, threshold {threshold:.3f})"
+        )
+    else:
+        header = f"EDR: [{profile}] {score:.3f} ({ml_model})"
+    return [header] + _format_bucket_factors(det_buckets, is_detection=True)
+
+
+# ---------------------------------------------------------------------------
+# Per-analyzer extractors
+# ---------------------------------------------------------------------------
+
+
+def _extract_edr_malware_verdict(edr_results):
+    if not isinstance(edr_results, dict):
+        return '', 0.0, 0.0, ''
+    best_model = ''
+    best_score = 0.0
+    best_threshold = 0.0
+    best_profile = ''
+
+    for profile_name, block in edr_results.items():
+        if not isinstance(block, dict):
+            continue
+        alerts = block.get('alerts') or []
+        for alert in alerts:
+            if not isinstance(alert, dict):
+                continue
+            raw = alert.get('raw') or {}
+            file_obj = raw.get('file') if isinstance(raw, dict) else None
+            ext_obj = None
+            if isinstance(file_obj, dict):
+                ext_obj = file_obj.get('Ext') or file_obj.get('ext')
+            ml = (
+                ext_obj.get('malware_classification')
+                if isinstance(ext_obj, dict)
+                else None
+            )
+            if not isinstance(ml, dict):
+                continue
+            ident = str(ml.get('identifier') or '').strip()
+            ver = str(ml.get('version') or '').strip()
+            try:
+                score = float(ml.get('score') or 0.0)
+            except (TypeError, ValueError):
+                score = 0.0
+            try:
+                threshold = float(ml.get('threshold') or 0.0)
+            except (TypeError, ValueError):
+                threshold = 0.0
+            if ident and score > best_score:
+                best_model = f'{ident}@{ver}' if ver else ident
+                best_score = score
+                best_threshold = threshold
+                best_profile = str(block.get('profile') or profile_name)
+    return best_model, best_score, best_threshold, best_profile
+
+
+def _extract_edr_findings(edr_results):
+    if not isinstance(edr_results, dict):
+        return []
+    out = []
+    for profile_name, block in edr_results.items():
+        if not isinstance(block, dict):
+            continue
+        profile = str(block.get('profile') or profile_name).strip().lower() or 'edr'
+        alerts = block.get('alerts') or []
+        added_alert = False
+        for alert in alerts:
+            if not isinstance(alert, dict):
+                continue
+            details = alert.get('details') if isinstance(alert.get('details'), dict) else {}
+            title = (
+                str(alert.get('title') or '').strip()
+                or str(details.get('reason') or '').strip()
+                or str(details.get('rule_description') or '').strip()
+                or str(details.get('event_code') or '').strip()
+            )
+            raw = alert.get('raw') if isinstance(alert.get('raw'), dict) else {}
+            file_obj = raw.get('file') if isinstance(raw.get('file'), dict) else {}
+            ext_obj = file_obj.get('Ext') or file_obj.get('ext') or {}
+            ml = ext_obj.get('malware_classification') if isinstance(ext_obj, dict) else {}
+            has_ml = isinstance(ml, dict) and bool(str(ml.get('identifier') or '').strip())
+            if _ELASTIC_HARNESS_CLEANUP_RULE in title.lower() and not has_ml:
+                continue
+
+            severity = _normalize_severity(alert.get('severity'))
+            if not severity:
+                severity = _normalize_severity(details.get('risk_score'))
+            if not severity:
+                severity = 'medium'
+
+            rule = f'{profile}/{_slug_rule(title or "alert")}'
+            out.append({
+                'stage': 'edr',
+                'tool': profile,
+                'rule': rule,
+                'severity': severity,
+                'indicator': title or 'EDR alert',
+                'label': title or 'EDR alert',
+            })
+            added_alert = True
+
+        summary = block.get('summary') if isinstance(block.get('summary'), dict) else {}
+        execution = block.get('execution') if isinstance(block.get('execution'), dict) else {}
+        status = str(block.get('status') or '').strip().lower()
+        exec_status = str(execution.get('exec_status') or '').strip().lower()
+        if not added_alert and (
+            status == 'blocked_by_av'
+            or summary.get('blocked_by_av')
+            or exec_status == 'virus'
+        ):
+            out.append({
+                'stage': 'edr',
+                'tool': profile,
+                'rule': f'{profile}/blocked-by-av',
+                'severity': 'high',
+                'indicator': 'blocked_by_av',
+                'label': f'{block.get("display_name") or profile} blocked binary (AV intercept)',
+            })
+    return out
+
+
+def _extract_static_findings(static_results):
+    det = []
+    hyg = []
+    if not isinstance(static_results, dict):
+        return det, hyg
+
+    # CheckPLZ AV verdicts are active detections (matching parseCheckPlz).
+    checkplz = static_results.get('checkplz')
+    if isinstance(checkplz, dict):
+        cp_findings = checkplz.get('findings')
+        if isinstance(cp_findings, dict):
+            for key in ('initial_threat', 'final_threat_detection'):
+                threat = _checkplz_threat(cp_findings.get(key))
+                if threat:
+                    det.append({
+                        'stage': 'edr',
+                        'tool': 'checkplz',
+                        'rule': key,
+                        'severity': 'high',
+                        'indicator': threat,
+                        'label': f'CheckPLZ {threat}',
+                    })
+
+    # Static YARA matches belong to findings/hygiene (matching classifyFinding).
+    yara = static_results.get('yara')
+    if isinstance(yara, dict):
+        for match in yara.get('matches') or []:
+            hyg.extend(_yara_match_findings(match, stage='static'))
+
+    # stringnalyzer is context-only (not scored).
+    return det, hyg
+
+
+def _checkplz_threat(value):
+    if value is None or value is False:
+        return ''
+    if value is True:
+        return 'flagged'
+    if isinstance(value, (int, float)):
+        return '' if value == 0 else str(value)
+    if isinstance(value, (list, dict)):
+        return '' if not value else str(value)
+    text = str(value).strip()
+    if text.lower() in _CLEAN_CHECKPLZ_VALUES:
+        return ''
+    return text
+
+
+def _yara_match_findings(match, stage='dynamic'):
+    if not isinstance(match, dict):
+        return []
+    rule = str(match.get('rule') or '').strip()
+    meta = match.get('metadata') or match.get('meta') or {}
+    sev = _normalize_severity(meta.get('severity')) if isinstance(meta, dict) else ''
+    if not sev:
+        sev = 'medium'
+    indicator = rule or 'yara_match'
+    return [{
+        'stage': stage,
+        'tool': 'yara',
+        'rule': rule or 'yara/match',
+        'severity': sev,
+        'indicator': indicator,
+        'label': rule or 'YARA match',
+    }]
+
+
+def _extract_dynamic_findings(dynamic_results, file_info=None):
+    if not isinstance(dynamic_results, dict):
+        return []
+    out = []
+
+    # Dynamic YARA
+    yara = dynamic_results.get('yara')
+    if isinstance(yara, dict):
+        for match in yara.get('matches') or []:
+            out.extend(_yara_match_findings(match, stage='dynamic'))
+
+    # HSB
+    hsb = dynamic_results.get('hsb')
+    if isinstance(hsb, dict):
+        out.extend(_extract_hsb_findings(hsb))
+
+    # Patriot
+    patriot = dynamic_results.get('patriot')
+    if isinstance(patriot, dict):
+        out.extend(_extract_patriot_findings(patriot))
+
+    # Moneta
+    moneta = dynamic_results.get('moneta')
+    if isinstance(moneta, dict):
+        out.extend(_extract_moneta_findings(moneta))
+
+    # PE-Sieve
+    pe_sieve = dynamic_results.get('pe_sieve') or dynamic_results.get('pe-sieve')
+    if isinstance(pe_sieve, dict):
+        out.extend(_extract_pe_sieve_findings(pe_sieve))
+
+    # RedEdr (Defender verdicts + ETW-TI + audit API + process/network/file/image)
+    rededr = dynamic_results.get('rededr')
+    if isinstance(rededr, dict):
+        out.extend(_extract_rededr_findings(rededr, file_info))
+
+    return out
+
+
+def _extract_hsb_findings(block):
+    findings_obj = block.get('findings')
+    if not isinstance(findings_obj, dict):
+        return []
+    entries = list(findings_obj.get('findings') or [])
+    for det in findings_obj.get('detections') or []:
+        if isinstance(det, dict):
+            entries.extend(det.get('findings') or [])
+
+    out = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        etype = str(entry.get('type') or '').strip()
+        desc = str(entry.get('description') or '').strip()
+        raw_msg = str(entry.get('raw_message') or '').strip()
+        kind = etype or desc
+        indicator = desc or raw_msg or etype
+        if not indicator:
+            continue
+        sev = _normalize_severity(entry.get('severity')) or 'medium'
+        out.append({
+            'stage': 'dynamic',
+            'tool': 'hsb',
+            'rule': f'hsb/{_slug_rule(kind)}',
+            'severity': sev,
+            'indicator': indicator,
+            'label': kind or indicator,
+        })
+    return out
+
+
+def _extract_patriot_findings(block):
+    findings_obj = block.get('findings')
+    if not isinstance(findings_obj, dict):
+        return []
+    out = []
+    for entry in findings_obj.get('findings') or []:
+        if not isinstance(entry, dict):
+            continue
+        etype = str(entry.get('type') or '').strip()
+        details = str(entry.get('details') or '').strip()
+        indicator = details or etype
+        if not indicator:
+            continue
+        parsed = entry.get('parsed_details') if isinstance(entry.get('parsed_details'), dict) else {}
+        base = parsed.get('base') or ''
+        sev = (
+            _normalize_severity(entry.get('level'))
+            or _normalize_severity(entry.get('severity'))
+            or 'medium'
+        )
+        out.append({
+            'stage': 'dynamic',
+            'tool': 'patriot',
+            'rule': f'patriot/{_slug_rule(etype or details)}',
+            'severity': sev,
+            'indicator': indicator,
+            'region_base': base,
+            'label': etype or indicator,
+        })
+    return out
+
+
+def _moneta_annotation_relevant(annotation):
+    lower = str(annotation or '').strip().lower()
+    if not lower:
+        return False
+    return (
+        'abnormal' in lower
+        or 'modified' in lower
+        or 'executable' in lower
+    )
+
+
+def _extract_moneta_findings(block):
+    findings_obj = block.get('findings')
+    if not isinstance(findings_obj, dict):
+        return []
+    fallback_sev = _normalize_severity(findings_obj.get('severity')) or 'medium'
+    out = []
+
+    for region in findings_obj.get('memory_regions') or []:
+        if not isinstance(region, dict):
+            continue
+        annotation = (
+            region.get('description')
+            or region.get('annotation')
+            or region.get('name')
+            or ''
+        )
+        if not _moneta_annotation_relevant(annotation):
+            continue
+        base = region.get('base') or region.get('address') or ''
+        out.append({
+            'stage': 'dynamic',
+            'tool': 'moneta',
+            'rule': f'moneta/{_slug_rule(annotation)}',
+            'severity': fallback_sev,
+            'indicator': f'{base} {annotation}'.strip(),
+            'region_base': base,
+            'label': str(annotation).strip(),
+        })
+
+    raw_output = findings_obj.get('raw_output')
+    if isinstance(raw_output, str) and raw_output:
+        for line in raw_output.splitlines():
+            parts = line.split('|')
+            if len(parts) < 2:
+                continue
+            m = _REGION_HEADER_RE.match(parts[0].strip())
+            if not m:
+                continue
+            base_hex = m.group(1).lower()
+            state_text = parts[1].strip().lower()
+            if state_text in ('mapped', 'private') or 'image' in state_text:
+                continue
+            annotation = parts[-1].strip()
+            if annotation.lower() == state_text or not _moneta_annotation_relevant(annotation):
+                continue
+            out.append({
+                'stage': 'dynamic',
+                'tool': 'moneta',
+                'rule': f'moneta/{_slug_rule(annotation)}',
+                'severity': fallback_sev,
+                'indicator': f'0x{base_hex} {annotation}',
+                'region_base': base_hex,
+                'label': annotation,
+            })
+
+    # Fallback when only aggregated counters are present (e.g. unit fixtures).
+    if not out:
+        for key in _MONETA_COUNTER_NAMES:
+            try:
+                count = int(findings_obj.get(key) or 0)
+            except (TypeError, ValueError):
+                count = 0
+            if count > 0:
+                out.append({
+                    'stage': 'dynamic',
+                    'tool': 'moneta',
+                    'rule': f'moneta/{_slug_rule(key)}',
+                    'severity': fallback_sev,
+                    'indicator': f'{key}={count}',
+                    'label': f'{key}={count}',
+                })
+    return out
+
+
+def _pe_sieve_dumped_bases(raw_text):
+    if not isinstance(raw_text, str) or not raw_text:
+        return []
+    bases = []
+    seen = set()
+    for line in raw_text.splitlines():
+        lower = line.lower()
+        if 'dumped module to:' not in lower and 'dumped pe to:' not in lower:
+            continue
+        for token in re.split(r'[\\\s]+', line):
+            if not token.lower().endswith('.shc'):
+                continue
+            candidate = token[:-4]
+            norm = _normalize_hex_key(candidate)
+            if norm and norm not in seen:
+                seen.add(norm)
+                bases.append(norm)
+    return bases
+
+
+def _extract_pe_sieve_findings(block):
+    findings_obj = block.get('findings')
+    if not isinstance(findings_obj, dict):
+        return []
+    fallback_sev = _normalize_severity(findings_obj.get('severity')) or 'medium'
+    raw_text = findings_obj.get('raw_output') or ''
+    bases = _pe_sieve_dumped_bases(raw_text)
+    if bases:
+        return [
+            {
+                'stage': 'dynamic',
+                'tool': 'pe_sieve',
+                'rule': 'pe_sieve/implanted-shc',
+                'severity': fallback_sev,
+                'indicator': f'implanted_shc at 0x{base}',
+                'region_base': base,
+                'label': f'implanted_shc at 0x{base}',
+            }
+            for base in bases
+        ]
+
+    for name in _PE_SIEVE_COUNTER_NAMES:
+        try:
+            count = int(findings_obj.get(name) or 0)
+        except (TypeError, ValueError):
+            count = 0
+        if count > 0:
+            return [{
+                'stage': 'dynamic',
+                'tool': 'pe_sieve',
+                'rule': f'pe_sieve/{_slug_rule(name)}',
+                'severity': fallback_sev,
+                'indicator': f'{name}={count}',
+                'label': f'{name}={count}',
+            }]
+    return []
+
+
+def _is_system_windows_path(path):
+    if not path:
+        return False
+    lower = str(path).strip().replace('/', '\\').lower()
+    if any(marker in lower for marker in _SYSTEM_DIR_MARKERS):
+        return True
+    if lower.startswith('c:\\windows\\') or lower.startswith('\\windows\\') or lower.startswith('\\systemroot\\'):
+        return True
+    return False
+
+
+def _etwti_operation(event_name):
+    action = str(event_name or '').strip().upper()
+    if action.startswith('KERNEL_THREATINT_TASK_'):
+        action = action[len('KERNEL_THREATINT_TASK_'):]
+    if 'WRITEVM' in action:
+        return 'write'
+    if 'READVM' in action:
+        return 'read'
+    if 'PROTECTVM' in action:
+        return 'protect'
+    if 'ALLOCVM' in action:
+        return 'allocate'
+    if 'SUSPENDRESUME' in action:
+        return 'suspend'
+    if 'MAPVIEW' in action:
+        return 'map'
+    return action.lower()
+
+
+def _as_int(value):
+    if value is None or isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value
+    text = str(value).strip()
+    if not text:
+        return 0
+    try:
+        return int(text, 16) if text.lower().startswith('0x') else int(text)
+    except ValueError:
+        return 0
+
+
+def _extract_rededr_findings(block, file_info=None):
+    findings_obj = block.get('findings')
+    if not isinstance(findings_obj, dict):
+        return []
+    out = []
+
+    proc_info = findings_obj.get('process_info') or {}
+    root_pid = _as_int(proc_info.get('pid'))
+    payload_image = str(proc_info.get('image_path') or '').strip().lower()
+    orig_name = (
+        str((file_info or {}).get('original_name') or '').strip().lower()
+    )
+
+    # 1. Defender threat verdicts -> critical in 'defender' bucket.
+    defender_events = findings_obj.get('defender_events') or []
+    threat_hits = [
+        e for e in defender_events
+        if isinstance(e, dict) and e.get('category') == 'threat'
+    ]
+    if threat_hits:
+        out.append({
+            'stage': 'dynamic',
+            'tool': 'defender',
+            'rule': 'defender/verdict',
+            'severity': 'critical',
+            'indicator': 'Defender threat verdict',
+            'label': f'Microsoft Defender threat verdict ({len(threat_hits)})',
+        })
+
+    # 2. ETW-TI memory operations (grouped by caller, target, operation).
+    seen_mem = set()
+    mem_count = 0
+    for ev in findings_obj.get('etwti_events') or []:
+        if not isinstance(ev, dict):
+            continue
+        op = _etwti_operation(ev.get('action') or ev.get('event'))
+        actor = _as_int(ev.get('calling_pid'))
+        target = _as_int(ev.get('target_pid'))
+        cross = target != 0 and actor != 0 and target != actor
+        if op == 'write':
+            sev, rule, ind = (
+                ('high', 'telemetry/cross-process-write', 'WriteProcessMemory')
+                if cross
+                else ('low', 'telemetry/self-write', 'NtWriteVirtualMemory')
+            )
+        elif op == 'protect':
+            sev, rule, ind = (
+                ('high', 'telemetry/cross-process-protect', 'VirtualProtectEx')
+                if cross
+                else ('medium', 'telemetry/self-protect', 'VirtualProtect')
+            )
+        elif op == 'suspend':
+            sev, rule, ind = ('high', 'telemetry/thread-suspend', 'SuspendThread')
+        elif op == 'allocate':
+            sev, rule, ind = (
+                ('medium', 'telemetry/cross-process-alloc', 'VirtualAllocEx')
+                if cross
+                else ('low', 'telemetry/self-alloc', 'VirtualAlloc')
+            )
+        elif op == 'read':
+            sev, rule, ind = ('low', 'telemetry/readvm', 'ReadProcessMemory')
+        elif op == 'map':
+            sev, rule, ind = ('medium', 'telemetry/map-view', 'MapViewOfFile')
+        else:
+            continue
+
+        dedupe = (rule, ind, target)
+        if dedupe in seen_mem:
+            continue
+        seen_mem.add(dedupe)
+        out.append({
+            'stage': 'dynamic',
+            'tool': 'telemetry',
+            'rule': rule,
+            'severity': sev,
+            'indicator': ind,
+            'label': ind,
+        })
+        mem_count += 1
+        if mem_count >= 8:
+            break
+
+    # 3. Audit API calls (matching telemetry/db_collect.go).
+    seen_audit = set()
+    for ev in findings_obj.get('audit_api_calls') or []:
+        if not isinstance(ev, dict):
+            continue
+        event_id = _as_int(ev.get('event_id'))
+        caller = _as_int(ev.get('caller_pid'))
+        target = _as_int(ev.get('target_pid'))
+        access = _as_int(ev.get('desired_access'))
+        if event_id == 3 and 'symlink' not in seen_audit:
+            seen_audit.add('symlink')
+            out.append({
+                'stage': 'dynamic',
+                'tool': 'telemetry',
+                'rule': 'telemetry/symlink',
+                'severity': 'medium',
+                'indicator': 'CreateSymbolicLink',
+                'label': 'CreateSymbolicLink',
+            })
+        elif event_id == 4 and 'setcontext' not in seen_audit:
+            seen_audit.add('setcontext')
+            out.append({
+                'stage': 'dynamic',
+                'tool': 'telemetry',
+                'rule': 'telemetry/thread-context',
+                'severity': 'high',
+                'indicator': 'SetContextThread',
+                'label': 'SetContextThread',
+            })
+        elif event_id == 6 and 'openthread' not in seen_audit:
+            seen_audit.add('openthread')
+            out.append({
+                'stage': 'dynamic',
+                'tool': 'telemetry',
+                'rule': 'telemetry/thread-access',
+                'severity': 'medium',
+                'indicator': 'OpenThread',
+                'label': 'OpenThread',
+            })
+        elif event_id == 5 and 'openprocess' not in seen_audit:
+            remote = target != 0 and caller != 0 and target != caller
+            risky = access != 0 and (access & 0x1F0FFF) == 0x1F0FFF
+            if remote or risky:
+                seen_audit.add('openprocess')
+                out.append({
+                    'stage': 'dynamic',
+                    'tool': 'telemetry',
+                    'rule': 'telemetry/process-access',
+                    'severity': 'high',
+                    'indicator': 'OpenProcess',
+                    'label': 'OpenProcess',
+                })
+
+    # 4. Child processes.
+    seen_proc = set()
+    for ev in findings_obj.get('child_processes') or []:
+        if not isinstance(ev, dict):
+            continue
+        pid = _as_int(ev.get('pid'))
+        if pid and root_pid and pid == root_pid:
+            continue
+        image = str(ev.get('image_name') or '').strip()
+        if orig_name and image.lower().endswith(orig_name):
+            continue
+        key = (pid, image.lower())
+        if key in seen_proc:
+            continue
+        seen_proc.add(key)
+        sev = 'medium' if (image and _is_system_windows_path(image)) else 'high'
+        out.append({
+            'stage': 'dynamic',
+            'tool': 'telemetry',
+            'rule': 'telemetry/child-process',
+            'severity': sev,
+            'indicator': 'CreateProcessW',
+            'label': f'CreateProcessW ({os.path.basename(image.replace(chr(92), "/")) or "child"})',
+        })
+
+    # 5. Outbound network flows (up to 5).
+    seen_net = set()
+    for ev in findings_obj.get('network_activity') or []:
+        if not isinstance(ev, dict):
+            continue
+        proto = str(ev.get('proto') or 'flow').lower()
+        remote = f"{ev.get('remote_addr') or '?'}:{ev.get('remote_port') or 0}"
+        local = f"{ev.get('local_addr') or '?'}:{ev.get('local_port') or 0}"
+        key = f'{proto}|{local}->{remote}'
+        if key in seen_net:
+            continue
+        seen_net.add(key)
+        out.append({
+            'stage': 'dynamic',
+            'tool': 'telemetry',
+            'rule': 'telemetry/network',
+            'severity': 'medium',
+            'indicator': 'connect',
+            'label': f'network {proto} {remote}',
+        })
+        if len(seen_net) >= 5:
+            break
+
+    # 6. Non-system file activity (up to 5).
+    seen_files = set()
+    for ev in findings_obj.get('file_operations') or []:
+        if not isinstance(ev, dict):
+            continue
+        path = str(ev.get('path') or '').strip()
+        if not path or _is_system_windows_path(path):
+            continue
+        low = path.lower()
+        if low in seen_files:
+            continue
+        seen_files.add(low)
+        op = str(ev.get('operation') or '').lower()
+        ind = 'CreateFileW'
+        if 'write' in op:
+            ind = 'WriteFile'
+        elif 'delete' in op:
+            ind = 'DeleteFileW'
+        elif 'rename' in op:
+            ind = 'MoveFileExW'
+        out.append({
+            'stage': 'dynamic',
+            'tool': 'telemetry',
+            'rule': 'telemetry/file-write',
+            'severity': 'medium',
+            'indicator': ind,
+            'label': ind,
+        })
+        if len(seen_files) >= 5:
+            break
+
+    # 7. Non-system image loads (up to 5).
+    seen_imgs = set()
+    for ev in findings_obj.get('image_loads') or []:
+        if not isinstance(ev, dict):
+            continue
+        img = str(ev.get('image_name') or '').strip()
+        if not img or _is_system_windows_path(img):
+            continue
+        low = img.lower()
+        if payload_image and low == payload_image:
+            continue
+        if orig_name and low.endswith(orig_name):
+            continue
+        if low in seen_imgs:
+            continue
+        seen_imgs.add(low)
+        base = os.path.basename(img.replace('\\', '/')) or img
+        out.append({
+            'stage': 'dynamic',
+            'tool': 'telemetry',
+            'rule': 'telemetry/user-image',
+            'severity': 'medium',
+            'indicator': base,
+            'label': f'user image {base}',
+        })
+        if len(seen_imgs) >= 5:
+            break
+
+    return out
+
+
+def _extract_pe_info_findings(pe_info):
+    """Extract static PE hygiene findings from pe_info."""
+    if not isinstance(pe_info, dict):
+        return []
+    out = []
+
+    checksum = pe_info.get('checksum_info')
+    if isinstance(checksum, dict):
+        is_valid = checksum.get('is_valid')
+        needs_update = bool(checksum.get('needs_update'))
+        stored = checksum.get('stored_checksum')
+        calc = checksum.get('calculated_checksum')
+        mismatch = (
+            (is_valid is False)
+            or needs_update
+            or (stored is not None and calc is not None and stored != calc)
+        )
+        if mismatch and checksum.get('build_with') not in ('go', 'rust'):
+            out.append({
+                'stage': 'static',
+                'tool': 'pe-info',
+                'rule': 'pe/checksum',
+                'severity': 'medium',
+                'indicator': 'PE checksum',
+                'label': 'PE checksum mismatch',
+            })
+
+    for note in (pe_info.get('detection_notes') or [])[:32]:
+        if not isinstance(note, str) or not note.strip():
+            continue
+        lower = note.lower()
+        if 'checksum' in lower and any(
+            w in lower for w in ('invalid', 'mismatch', 'missing')
+        ):
+            out.append({
+                'stage': 'static',
+                'tool': 'pe-info',
+                'rule': 'pe/checksum',
+                'severity': 'medium',
+                'indicator': 'PE checksum',
+                'label': 'PE checksum mismatch',
+            })
+        elif 'non-standard pe section' in lower or 'nonstandard pe section' in lower:
+            out.append({
+                'stage': 'static',
+                'tool': 'pe-info',
+                'rule': 'pe/sections',
+                'severity': 'medium',
+                'indicator': 'Non-standard PE sections',
+                'label': 'Non-standard PE sections',
+            })
+        elif 'process injection' in lower:
+            out.append({
+                'stage': 'static',
+                'tool': 'pe-info',
+                'rule': 'pe/injection',
+                'severity': 'medium',
+                'indicator': 'Process injection capabilities',
+                'label': 'Process injection capabilities',
+            })
+
+    for imp in (pe_info.get('suspicious_imports') or [])[:64]:
+        if not isinstance(imp, dict):
+            continue
+        fn = str(imp.get('function') or '').strip()
+        if fn:
+            out.append({
+                'stage': 'static',
+                'tool': 'pe-info',
+                'rule': 'pe/import',
+                'severity': 'medium',
+                'indicator': fn,
+                'label': f'import {fn}',
+            })
+
+    for sec in (pe_info.get('sections') or [])[:64]:
+        if not isinstance(sec, dict):
+            continue
+        name = str(sec.get('name') or '').strip()
+        try:
+            entropy = float(sec.get('entropy') or 0.0)
+        except (TypeError, ValueError):
+            entropy = 0.0
+        if name and entropy >= 7.5:
+            out.append({
+                'stage': 'static',
+                'tool': 'pe-info',
+                'rule': 'pe/entropy',
+                'severity': 'high',
+                'indicator': name,
+                'label': f'section {name} entropy {entropy:.2f}',
+            })
+
+    return out
+
+
+# ---------------------------------------------------------------------------
+# BYOVD driver scoring (unchanged 0-100 exploitation potential scale)
+# ---------------------------------------------------------------------------
 
 
 def _calculate_byovd_risk(byovd_results):
@@ -233,7 +1472,9 @@ def _calculate_byovd_risk(byovd_results):
     )
 
     if win11_blocked and win10_blocked:
-        risk_factors.append("Blocked on both Windows 10 and 11 - minimal exploitation potential")
+        risk_factors.append(
+            "Blocked on both Windows 10 and 11 - minimal exploitation potential"
+        )
         return 0, risk_factors
 
     if has_danger:
@@ -249,7 +1490,9 @@ def _calculate_byovd_risk(byovd_results):
             danger_factors.append("communication mechanisms")
 
         if danger_factors:
-            risk_factors.append(f"Critical capabilities: {', '.join(danger_factors)}")
+            risk_factors.append(
+                f"Critical capabilities: {', '.join(danger_factors)}"
+            )
 
     if not win11_blocked:
         risk_score += 25
@@ -280,283 +1523,3 @@ def _calculate_byovd_risk(byovd_results):
         risk_factors.append(f"Win11 block reason: {detailed['win11_block_reason']}")
 
     return final_score, risk_factors
-
-
-def _calculate_static_risk(static_results):
-    static_risk = 0
-    risk_factors = []
-
-    yara_matches = static_results.get('yara', {}).get('matches', [])
-    yara_score, yara_factors = calculate_yara_risk(yara_matches)
-    if yara_score > 0:
-        match_multiplier = min(len(yara_matches) * 0.15 + 1, 1.5)
-        static_risk += yara_score * match_multiplier
-        risk_factors.extend(yara_factors)
-
-    checkplz_findings = static_results.get('checkplz', {}).get('findings', {})
-    if checkplz_findings:
-        threat_score = 0
-        if checkplz_findings.get('initial_threat'):
-            threat_score += 50
-            risk_factors.append("Critical: CheckPLZ AV signature triggered")
-
-        indicators = checkplz_findings.get('threat_indicators', [])
-        if indicators:
-            indicator_score = min(len(indicators) * 15, 40)
-            threat_score += indicator_score
-            risk_factors.append(f"{len(indicators)} additional signature indicators observed")
-
-        static_risk += threat_score
-
-    if static_results.get('file_entropy'):
-        entropy = static_results['file_entropy']
-        if entropy > 7.5:
-            static_risk += 30
-            risk_factors.append(f"Critical overall file entropy: {entropy:.2f}")
-        elif entropy > 7.0:
-            static_risk += 20
-            risk_factors.append(f"High overall file entropy: {entropy:.2f}")
-
-    return static_risk, risk_factors
-
-
-def _calculate_dynamic_risk(dynamic_results, analysis_type):
-    dynamic_risk = 0
-    risk_factors = []
-
-    yara_matches = dynamic_results.get('yara', {}).get('matches', [])
-    yara_score, yara_factors = calculate_yara_risk(yara_matches)
-    if yara_score > 0:
-        dynamic_risk += yara_score
-        risk_factors.extend(yara_factors)
-
-    pesieve_findings = dynamic_results.get('pe_sieve', {}).get('findings', {})
-    pesieve_suspicious = int(pesieve_findings.get('total_suspicious', 0))
-    if pesieve_suspicious > 0:
-        severity_multiplier = 1.5 if pesieve_findings.get('severity') == 'critical' else 1.0
-        pe_sieve_score = min(
-            pesieve_suspicious * (20 if analysis_type == 'file' else 15) * severity_multiplier,
-            45 if analysis_type == 'file' else 30,
-        )
-        dynamic_risk += pe_sieve_score
-        risk_factors.append(f"PE-Sieve observed {pesieve_suspicious} memory modifications")
-
-    dynamic_risk += _calculate_memory_anomaly_risk(dynamic_results, analysis_type, risk_factors)
-    dynamic_risk += _calculate_behavior_risk(dynamic_results, analysis_type, risk_factors)
-    dynamic_risk += _calculate_hsb_risk(dynamic_results, analysis_type, risk_factors)
-    dynamic_risk += _calculate_rededr_risk(dynamic_results, analysis_type, risk_factors)
-
-    return dynamic_risk, risk_factors
-
-
-_EDR_HIGH_SEVERITY = {'high', 'critical'}
-
-
-def _calculate_edr_risk(edr_results):
-    """Score contribution from Elastic-EDR (or similar) runs.
-
-    `edr_results` is a {profile_name: findings_dict} mapping. We aggregate
-    across profiles by taking the strongest signal — if any profile's EDR
-    raised a high/critical alert, that's the file's contribution. A
-    "blocked_by_av" status without any alerts still counts (the AV
-    intercepted the payload at write/spawn — a real-world detection).
-
-    Cap is +50, mirroring the Defender-at-runtime branch in
-    `_calculate_rededr_risk`. The two are intentionally similar in weight
-    because they describe the same kind of event from different vantage
-    points (local Defender ETW vs. EDR backend correlation).
-    """
-    if not edr_results:
-        return 0, []
-
-    best_score = 0
-    factors = []
-
-    for profile_name, findings in edr_results.items():
-        if not isinstance(findings, dict):
-            continue
-
-        status = findings.get('status') or ''
-        alerts = findings.get('alerts') or []
-        summary = findings.get('summary') or {}
-        display = findings.get('display_name') or profile_name
-
-        high_severity_count = summary.get('high_severity_alerts')
-        if high_severity_count is None:
-            high_severity_count = sum(
-                1 for a in alerts
-                if isinstance(a, dict)
-                and str(a.get('severity', '')).lower() in _EDR_HIGH_SEVERITY
-            )
-
-        contribution = 0
-        if status == 'blocked_by_av':
-            # AV intercepted on write or spawn. The payload never ran, but
-            # this is itself a strong real-world detection.
-            contribution = 35
-            factors.append(
-                f"{display} blocked the binary at write/spawn time (AV intercept)"
-            )
-        elif high_severity_count > 0:
-            contribution = 50
-            factors.append(
-                f"Critical: {display} raised {high_severity_count} high/critical "
-                f"detection alert{'s' if high_severity_count != 1 else ''}"
-            )
-        elif len(alerts) > 0:
-            # Lower-severity alerts still count — but as a moderate signal.
-            contribution = 15
-            factors.append(
-                f"{display} raised {len(alerts)} low/medium detection alert"
-                f"{'s' if len(alerts) != 1 else ''}"
-            )
-
-        if contribution > best_score:
-            best_score = contribution
-
-    return best_score, factors
-
-
-def _calculate_rededr_risk(dynamic_results, analysis_type, risk_factors):
-    """Defender-only contribution from RedEdr telemetry.
-
-    The analyzer classifies every defender_events entry as one of:
-      threat   — real detection (ThreatFound, real threat verdict, etc.)
-      scan     — Defender behavior monitor actively engaged with our process
-                 (BmModuleLoad / BmNotificationHandle* / BmOpenProcess)
-      internal — Defender's own state plumbing (BmInternal / BmEtw)
-      other    — anything else (e.g., msmpeng ThreadStop)
-
-    Only `threat` events bump the score. `scan` is descriptive (operator
-    knows Defender engaged but didn't flag — typically the win state). The
-    other RedEdr signals (network, audit-API, file ops, child processes)
-    stay descriptive too, per the design decision.
-    """
-    rededr = dynamic_results.get('rededr', {}).get('findings', {})
-    defender = rededr.get('defender_events') or []
-    if not defender:
-        return 0
-
-    threat_hits = [e for e in defender if e.get('category') == 'threat']
-
-    if threat_hits:
-        # ThreatFound-class verdict at runtime is the strongest possible signal.
-        risk_factors.append(
-            f"Critical: Microsoft Defender flagged the binary at runtime "
-            f"({len(threat_hits)} threat verdict{'s' if len(threat_hits) != 1 else ''})"
-        )
-        return 50
-    return 0
-
-
-def _calculate_memory_anomaly_risk(dynamic_results, analysis_type, risk_factors):
-    moneta_findings = dynamic_results.get('moneta', {}).get('findings', {})
-    if not moneta_findings:
-        return 0
-
-    memory_scores = {
-        'total_private_rwx': 15 if analysis_type == 'file' else 10,
-        'total_modified_code': 12 if analysis_type == 'file' else 10,
-        'total_heap_executable': 10,
-        'total_modified_pe_header': 10,
-        'total_private_rx': 8,
-        'total_inconsistent_x': 8,
-        'total_missing_peb': 5,
-        'total_mismatching_peb': 5,
-    }
-
-    total_score = 0
-    anomaly_count = 0
-
-    for key, weight in memory_scores.items():
-        count = int(moneta_findings.get(key, 0) or 0)
-        if count > 0:
-            total_score += min(count * weight, weight * 2)
-            anomaly_count += count
-
-    if anomaly_count > 0:
-        risk_factors.append(f"{anomaly_count} weighted memory anomalies observed")
-        return min(total_score, 40 if analysis_type == 'file' else 30)
-
-    return 0
-
-
-def _calculate_behavior_risk(dynamic_results, analysis_type, risk_factors):
-    patriot_findings = dynamic_results.get('patriot', {}).get('findings', {})
-    if not patriot_findings:
-        return 0
-
-    behaviors = patriot_findings.get('findings', [])
-    behavior_count = len(behaviors)
-
-    if behavior_count == 0:
-        return 0
-
-    severity_scores = {
-        'critical': 25 if analysis_type == 'file' else 20,
-        'high': 15,
-        'medium': 10,
-        'low': 5,
-    }
-
-    behavior_score = 0
-    for behavior in behaviors:
-        severity = behavior.get('severity', 'low')
-        behavior_score += severity_scores.get(severity, 5)
-
-    risk_factors.append(f"{behavior_count} weighted runtime indicators observed")
-    return min(behavior_score, 35)
-
-
-def _calculate_hsb_risk(dynamic_results, analysis_type, risk_factors):
-    hsb_findings = dynamic_results.get('hsb', {}).get('findings', {})
-    if not (hsb_findings and hsb_findings.get('detections')):
-        return 0
-
-    total_hsb_score = 0
-    for detection in hsb_findings['detections']:
-        if not detection.get('findings'):
-            continue
-
-        count = len(detection['findings'])
-        severity = detection.get('max_severity', 0)
-
-        if analysis_type == 'file':
-            severity_multiplier = 1 + (severity * 0.5)
-            detection_score = min(count * 15 * severity_multiplier, 40)
-        else:
-            severity_scores = {0: 10, 1: 15, 2: 20}
-            max_scores = {0: 20, 1: 25, 2: 35}
-            detection_score = min(
-                count * severity_scores.get(severity, 10),
-                max_scores.get(severity, 20),
-            )
-
-        total_hsb_score += detection_score
-
-        severity_text = ["LOW", "MID", "HIGH"][min(severity, 2)]
-        if severity >= 2:
-            risk_factors.append(f"Critical: {count} high-severity memory operations observed")
-        else:
-            risk_factors.append(f"{count} {severity_text} severity memory operations observed")
-
-    return min(total_hsb_score, 45 if analysis_type == 'file' else 35)
-
-
-def _normalize_risk_score(risk_score, analysis_type, dynamic_results, risk_factors):
-    if analysis_type == 'file':
-        base_score = min(max(risk_score, 0), 100)
-        if base_score > 75:
-            risk_score = min(base_score * 1.15, 100)
-    else:
-        yara_matches = dynamic_results.get('yara', {}).get('matches', []) if dynamic_results else []
-        pesieve_findings = dynamic_results.get('pe_sieve', {}).get('findings', {}) if dynamic_results else {}
-        pesieve_suspicious = int(pesieve_findings.get('total_suspicious', 0))
-
-        if len(yara_matches) == 0 and pesieve_suspicious <= 1:
-            risk_score = min(risk_score, 65)
-
-        if all(f.lower().find('high') == -1 for f in risk_factors):
-            risk_score = min(risk_score, 75)
-
-    return risk_score

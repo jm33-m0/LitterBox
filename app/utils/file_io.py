@@ -25,7 +25,7 @@ from .forensics import calculate_entropy, get_security_analyzer
 from .htmlsmuggle import get_html_smuggle_info
 from .lnk import get_lnk_info
 from .office import get_office_info
-from .risk_analyzer import RiskCalculator
+from .risk_analyzer import assess_detection
 
 
 class FileTypeDetector:
@@ -432,36 +432,10 @@ def save_uploaded_file(file, config, exec_timeout=None):
         file_info.update(get_pe_info(filepath, malapi_path))
 
         if file_info.get('pe_info'):
-            pe_info = file_info['pe_info']
-            build_with = pe_info.get('build_with')
-
-            risk_score = 0
-            risk_factors = []
-
-            if build_with in ['go', 'rust']:
-                risk_score = 15
-                risk_factors.append(
-                    f"Binary built with {build_with.upper()} - Runtime imports expected"
-                )
-            else:
-                pe_risk, pe_factors = RiskCalculator.calculate_pe_risk(pe_info)
-                risk_score = pe_risk
-                risk_factors.extend(pe_factors)
-
-            if risk_score >= 75:
-                risk_level = "Critical"
-            elif risk_score >= 50:
-                risk_level = "High"
-            elif risk_score >= 25:
-                risk_level = "Medium"
-            else:
-                risk_level = "Low"
-
-            file_info['risk_assessment'] = {
-                'score': risk_score,
-                'level': risk_level,
-                'factors': risk_factors,
-            }
+            file_info['risk_assessment'] = assess_detection(
+                analysis_type='file',
+                file_info=file_info,
+            )
 
     elif file_type_info['family'] == 'office':
         office_result = get_office_info(filepath, malapi_path)

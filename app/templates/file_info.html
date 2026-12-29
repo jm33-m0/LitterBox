@@ -54,10 +54,19 @@
             <div class="lb-hero-meta lb-mono">MD5: {{ file_info.md5 }}</div>
         </div>
         <div class="lb-col">
+            {% set ra = file_info.risk_assessment or {} %}
+            {% set ra_score = ra.score if ra.score is defined else 0 %}
+            {% set ra_conf = ra.confidence if ra.confidence is defined else (ra_score / 100.0) %}
+            {% set ra_model = ra.score_model if ra.score_model is defined else 'findings/detection' %}
+            {% set ra_level = ra.level if ra.level is defined else 'Low' %}
             <div class="lb-hero-label">Detection</div>
-            <div class="lb-hero-score">{{ file_info.risk_assessment.score }}<span class="unit">/100</span></div>
-            <div class="lb-hero-meta {% if file_info.risk_assessment.level == 'Critical' or file_info.risk_assessment.level == 'High' %}crit{% elif file_info.risk_assessment.level == 'Medium' %}medium{% else %}low{% endif %}">
-                {{ file_info.risk_assessment.level }}
+            {% if ra_model == 'byovd' %}
+                <div class="lb-hero-score">{{ ra_score }}<span class="unit">/100</span></div>
+            {% else %}
+                <div class="lb-hero-score">{{ "%.3f"|format(ra_conf) }}<span class="unit">{{ ra_model }}</span></div>
+            {% endif %}
+            <div class="lb-hero-meta {% if ra_level == 'Critical' or ra_level == 'High' %}crit{% elif ra_level == 'Medium' %}medium{% else %}low{% endif %}">
+                {{ ra_level }}{% if ra.threshold is defined and ra.threshold %} · thr {{ "%.3f"|format(ra.threshold) }}{% endif %}
             </div>
         </div>
         <div class="lb-col">
@@ -72,20 +81,48 @@
 
 <!-- Detection score bar -->
 <div class="lb-panel">
-    <div class="lb-panel-hdr"><span class="lb-glyph">▸</span>Detection Assessment</div>
+    {% set ra = file_info.risk_assessment or {} %}
+    {% set ra_score = ra.score if ra.score is defined else 0 %}
+    {% set ra_conf = ra.confidence if ra.confidence is defined else (ra_score / 100.0) %}
+    {% set ra_model = ra.score_model if ra.score_model is defined else 'findings/detection' %}
+    {% set ra_level = ra.level if ra.level is defined else 'Low' %}
+    <div class="lb-panel-hdr">
+        <span class="lb-glyph">▸</span>Detection Assessment
+        <span class="lb-panel-badge">{{ ra_model }}</span>
+    </div>
     <div class="lb-panel-body">
         <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 12px;">
-            <span class="lb-tag {{ file_info.risk_assessment.level|lower }}">{{ file_info.risk_assessment.level }}</span>
-            <span class="lb-mono lb-strong">{{ file_info.risk_assessment.score }}%</span>
+            <span class="lb-tag {{ ra_level|lower }}">{{ ra_level }}</span>
+            {% if ra_model == 'byovd' %}
+                <span class="lb-mono lb-strong">{{ ra_score }}%</span>
+            {% else %}
+                <span class="lb-mono lb-strong">{{ "%.3f"|format(ra_conf) }}</span>
+                {% if ra.threshold is defined and ra.threshold %}
+                    <span class="lb-mono lb-muted" style="font-size: 12px;">threshold {{ "%.3f"|format(ra.threshold) }}</span>
+                {% endif %}
+            {% endif %}
             <div style="flex: 1; height: 4px; background: var(--lb-bg); border: 1px solid var(--lb-border); position: relative;">
-                <div style="position: absolute; top: 0; left: 0; height: 100%; width: {{ file_info.risk_assessment.score }}%; background: {% if file_info.risk_assessment.level == 'Critical' or file_info.risk_assessment.level == 'High' %}var(--lb-sev-critical){% elif file_info.risk_assessment.level == 'Medium' %}var(--lb-sev-medium){% else %}var(--lb-sev-low){% endif %};"></div>
+                <div style="position: absolute; top: 0; left: 0; height: 100%; width: {{ ra_score }}%; background: {% if ra_level == 'Critical' or ra_level == 'High' %}var(--lb-sev-critical){% elif ra_level == 'Medium' %}var(--lb-sev-medium){% else %}var(--lb-sev-low){% endif %};"></div>
             </div>
         </div>
 
-        {% if file_info.risk_assessment.factors %}
+        {% if ra.buckets is defined and ra.buckets %}
+        <div class="lb-eyebrow" style="margin-bottom: 8px;">Sensor Buckets (Noisy-OR)</div>
+        <div style="display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px;">
+            {% for b in ra.buckets %}
+            <div style="display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; background: var(--lb-bg); border: 1px solid var(--lb-border); font-size: 12px;">
+                <span class="lb-mono lb-strong">{{ b.bucket }}</span>
+                <span class="lb-tag {{ b.max_severity|lower }}" style="font-size: 10px; padding: 1px 5px;">{{ "%.3f"|format(b.confidence) }}</span>
+                <span class="lb-muted">({{ b.count }})</span>
+            </div>
+            {% endfor %}
+        </div>
+        {% endif %}
+
+        {% if ra.factors %}
         <div class="lb-eyebrow" style="margin-bottom: 8px;">Triggering Indicators</div>
         <ul style="list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 4px;">
-            {% for factor in file_info.risk_assessment.factors %}
+            {% for factor in ra.factors %}
             <li style="display: flex; gap: 8px; padding: 6px 10px; background: var(--lb-bg); border-left: 2px solid rgba(248, 113, 113, 0.4); font-size: 13px;">
                 <span style="color: var(--lb-accent-soft);">!</span>
                 <span class="lb-dim">{{ factor }}</span>
