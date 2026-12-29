@@ -41,11 +41,17 @@ SEVERITY_WEIGHTS = {
 }
 
 # (anchor, ceiling) per maximum severity in a sensor bucket.
+# Calibrated to CVSS v3/v4 and Elastic Security canonical risk_score bands
+# (Low=21 -> <0.40, Medium=47 -> 0.40-0.69, High=73 -> 0.70-0.89, Critical=99 -> >=0.90):
+#   - low:      0.05 -> 0.25 (stays Low; multiple low signals remain Low)
+#   - medium:   0.20 -> 0.55 (isolated medium = 0.20 Low; clustered mediums = Medium)
+#   - high:     0.70 -> 0.85 (confirmed high detection = High; 2 independent highs -> Critical)
+#   - critical: 0.90 -> 0.98 (confirmed AV/EDR verdict = Critical)
 SEVERITY_BANDS = (
-    (10.0, 0.80, 0.92),  # critical
-    (4.0, 0.45, 0.72),   # high
-    (1.5, 0.05, 0.35),   # medium
-    (0.0, 0.02, 0.05),   # low
+    (10.0, 0.90, 0.98),  # critical -> Critical
+    (4.0, 0.70, 0.85),   # high     -> High
+    (1.5, 0.20, 0.55),   # medium   -> Low (isolated) to Medium (clustered)
+    (0.0, 0.05, 0.25),   # low      -> Low
 )
 
 _SEVERITY_RANK = {
@@ -178,23 +184,24 @@ def calculate_yara_risk(matches):
 
 
 def get_confidence_level(confidence):
-    """Map a normalized [0, 1] detection confidence to a severity band.
+    """Map a normalized [0, 1] detection confidence to a SOC/CVSS severity band.
 
-    Thresholds align with the Noisy-OR severity anchors:
-      - >= 0.75: Critical (critical anchor = 0.80)
-      - >= 0.45: High     (high anchor = 0.45)
-      - >= 0.05: Medium   (medium anchor = 0.05)
-      - <  0.05: Low      (low-only or clean)
+    Aligned with CVSS v3/v4 and Elastic Security canonical risk_score values
+    (low=21, medium=47, high=73, critical=99):
+      - >= 0.90: Critical
+      - >= 0.70: High
+      - >= 0.40: Medium
+      - <  0.40: Low
     """
     try:
         val = float(confidence or 0.0)
     except (TypeError, ValueError):
         val = 0.0
-    if val >= 0.75:
+    if val >= 0.90:
         return 'Critical'
-    if val >= 0.45:
+    if val >= 0.70:
         return 'High'
-    if val >= 0.05:
+    if val >= 0.40:
         return 'Medium'
     return 'Low'
 
@@ -293,18 +300,27 @@ def assess_detection(analysis_type='process', file_info=None,
     det_conf, det_buckets = _score_findings(det_findings, is_detection=True)
     hyg_conf, hyg_buckets = _score_findings(hyg_findings, is_detection=False)
 
-    if ml_score > 0:
-        confidence = min(max(ml_score, 0.0), 1.0)
+    ml_conf = min(max(ml_score, 0.0), 1.0) if ml_score > 0 else 0.0
+    ml_meets_threshold = (ml_threshold <= 0.0) or (ml_conf >= ml_threshold)
+    det_is_low_noise_only = bool(det_buckets) and all(
+        b.get('max_severity') == 'low' for b in det_buckets
+    )
+
+    if ml_conf > 0 and (
+        (ml_meets_threshold and ml_conf >= det_conf)
+        or (det_conf == 0.0 and hyg_conf == 0.0)
+    ):
+        confidence = ml_conf
         score_model = ml_model
         threshold = round(ml_threshold, 3) if ml_threshold > 0 else 0.0
         active_buckets = det_buckets
         factors = _format_ml_factors(
             ml_profile, ml_model, confidence, threshold, det_buckets
         )
-    elif det_conf > 0:
-        confidence = det_conf
+    elif det_conf > 0 and not (det_is_low_noise_only and hyg_conf > det_conf):
+        confidence = max(det_conf, ml_conf) if ml_meets_threshold else det_conf
         score_model = SCORE_MODEL_FINDINGS_DETECTION
-        threshold = 0.0
+        threshold = round(ml_threshold, 3) if (ml_conf > 0 and ml_threshold > 0) else 0.0
         active_buckets = det_buckets
         factors = _format_bucket_factors(det_buckets, is_detection=True)
     elif hyg_conf > 0:
@@ -373,9 +389,9 @@ def _normalize_severity(level):
             return 'low'
         return ''
     text = str(level).strip().lower()
-    if text in ('critical',):
+    if text in ('critical', '100'):
         return 'critical'
-    if text in ('high', 'malicious', 'severe', '100', '80'):
+    if text in ('high', 'malicious', 'severe', '80'):
         return 'high'
     if text in ('medium', 'mid', 'moderate', 'suspect', 'suspicious', '50'):
         return 'medium'
@@ -734,7 +750,7 @@ def _extract_edr_findings(edr_results):
                 'stage': 'edr',
                 'tool': profile,
                 'rule': f'{profile}/blocked-by-av',
-                'severity': 'high',
+                'severity': 'critical',
                 'indicator': 'blocked_by_av',
                 'label': f'{block.get("display_name") or profile} blocked binary (AV intercept)',
             })
@@ -893,7 +909,12 @@ def _extract_patriot_findings(block):
         if not indicator:
             continue
         parsed = entry.get('parsed_details') if isinstance(entry.get('parsed_details'), dict) else {}
-        base = parsed.get('base') or ''
+        base = (
+            parsed.get('base')
+            or parsed.get('region_address')
+            or parsed.get('target')
+            or ''
+        )
         sev = (
             _normalize_severity(entry.get('level'))
             or _normalize_severity(entry.get('severity'))
@@ -919,14 +940,42 @@ def _moneta_annotation_relevant(annotation):
         'abnormal' in lower
         or 'modified' in lower
         or 'executable' in lower
+        or 'non-image' in lower
+        or 'inconsistent' in lower
+        or 'missing peb' in lower
+        or 'mismatching peb' in lower
+        or 'unsigned module' in lower
     )
+
+
+def _moneta_severity(annotation_or_key, perms='', explicit_sev=''):
+    if explicit_sev:
+        return explicit_sev
+    lower = str(annotation_or_key or '').strip().lower()
+    perms_lower = str(perms or '').strip().lower()
+    if (
+        'rwx' in lower
+        or 'rwx' in perms_lower
+        or 'modified code' in lower
+        or 'total_modified_code' in lower
+        or 'non-image' in lower
+        or 'total_threads_non_image' in lower
+        or 'heap_executable' in lower
+        or ('heap' in lower and 'executable' in lower)
+        or 'inconsistent' in lower
+        or 'abnormal private executable' in lower
+        or 'total_abnormal_private_exec' in lower
+        or 'total_private_rwx' in lower
+    ):
+        return 'high'
+    return 'medium'
 
 
 def _extract_moneta_findings(block):
     findings_obj = block.get('findings')
     if not isinstance(findings_obj, dict):
         return []
-    fallback_sev = _normalize_severity(findings_obj.get('severity')) or 'medium'
+    explicit_sev = _normalize_severity(findings_obj.get('severity'))
     out = []
 
     for region in findings_obj.get('memory_regions') or []:
@@ -941,11 +990,12 @@ def _extract_moneta_findings(block):
         if not _moneta_annotation_relevant(annotation):
             continue
         base = region.get('base') or region.get('address') or ''
+        perms = region.get('permissions') or region.get('perms') or ''
         out.append({
             'stage': 'dynamic',
             'tool': 'moneta',
             'rule': f'moneta/{_slug_rule(annotation)}',
-            'severity': fallback_sev,
+            'severity': _moneta_severity(annotation, perms=perms, explicit_sev=explicit_sev),
             'indicator': f'{base} {annotation}'.strip(),
             'region_base': base,
             'label': str(annotation).strip(),
@@ -955,23 +1005,21 @@ def _extract_moneta_findings(block):
     if isinstance(raw_output, str) and raw_output:
         for line in raw_output.splitlines():
             parts = line.split('|')
-            if len(parts) < 2:
+            if len(parts) < 3:
                 continue
             m = _REGION_HEADER_RE.match(parts[0].strip())
             if not m:
                 continue
             base_hex = m.group(1).lower()
-            state_text = parts[1].strip().lower()
-            if state_text in ('mapped', 'private') or 'image' in state_text:
-                continue
-            annotation = parts[-1].strip()
-            if annotation.lower() == state_text or not _moneta_annotation_relevant(annotation):
+            col1 = parts[1].strip()
+            annotation = ' | '.join(p.strip() for p in parts[2:] if p.strip())
+            if not _moneta_annotation_relevant(annotation):
                 continue
             out.append({
                 'stage': 'dynamic',
                 'tool': 'moneta',
                 'rule': f'moneta/{_slug_rule(annotation)}',
-                'severity': fallback_sev,
+                'severity': _moneta_severity(annotation, perms=col1, explicit_sev=explicit_sev),
                 'indicator': f'0x{base_hex} {annotation}',
                 'region_base': base_hex,
                 'label': annotation,
@@ -989,11 +1037,20 @@ def _extract_moneta_findings(block):
                     'stage': 'dynamic',
                     'tool': 'moneta',
                     'rule': f'moneta/{_slug_rule(key)}',
-                    'severity': fallback_sev,
+                    'severity': _moneta_severity(key, explicit_sev=explicit_sev),
                     'indicator': f'{key}={count}',
                     'label': f'{key}={count}',
                 })
     return out
+
+
+_PE_SIEVE_HIGH_COUNTERS = frozenset({
+    'implanted_shc',
+    'implanted_pe',
+    'implanted',
+    'replaced',
+})
+_PE_SIEVE_LOW_COUNTERS = frozenset({'other'})
 
 
 def _pe_sieve_dumped_bases(raw_text):
@@ -1006,13 +1063,20 @@ def _pe_sieve_dumped_bases(raw_text):
         if 'dumped module to:' not in lower and 'dumped pe to:' not in lower:
             continue
         for token in re.split(r'[\\\s]+', line):
-            if not token.lower().endswith('.shc'):
+            tlow = token.lower()
+            ext = ''
+            for suffix in ('.shc', '.dll', '.exe'):
+                if tlow.endswith(suffix):
+                    ext = suffix
+                    break
+            if not ext:
                 continue
-            candidate = token[:-4]
+            # Filenames look like "<hex>.shc" or "<hex>.name.dll"
+            candidate = token[:-len(ext)].split('.')[0]
             norm = _normalize_hex_key(candidate)
             if norm and norm not in seen:
                 seen.add(norm)
-                bases.append(norm)
+                bases.append((norm, ext))
     return bases
 
 
@@ -1020,38 +1084,48 @@ def _extract_pe_sieve_findings(block):
     findings_obj = block.get('findings')
     if not isinstance(findings_obj, dict):
         return []
-    fallback_sev = _normalize_severity(findings_obj.get('severity')) or 'medium'
+    explicit_sev = _normalize_severity(findings_obj.get('severity'))
     raw_text = findings_obj.get('raw_output') or ''
     bases = _pe_sieve_dumped_bases(raw_text)
     if bases:
-        return [
-            {
+        out = []
+        for base, ext in bases:
+            kind = 'implanted_shc' if ext == '.shc' else 'implanted_pe'
+            out.append({
                 'stage': 'dynamic',
                 'tool': 'pe_sieve',
-                'rule': 'pe_sieve/implanted-shc',
-                'severity': fallback_sev,
-                'indicator': f'implanted_shc at 0x{base}',
+                'rule': f'pe_sieve/{_slug_rule(kind)}',
+                'severity': explicit_sev or 'high',
+                'indicator': f'{kind} at 0x{base}',
                 'region_base': base,
-                'label': f'implanted_shc at 0x{base}',
-            }
-            for base in bases
-        ]
+                'label': f'{kind} at 0x{base}',
+            })
+        return out
 
+    out = []
     for name in _PE_SIEVE_COUNTER_NAMES:
         try:
             count = int(findings_obj.get(name) or 0)
         except (TypeError, ValueError):
             count = 0
         if count > 0:
-            return [{
+            if explicit_sev:
+                sev = explicit_sev
+            elif name in _PE_SIEVE_HIGH_COUNTERS:
+                sev = 'high'
+            elif name in _PE_SIEVE_LOW_COUNTERS:
+                sev = 'low'
+            else:
+                sev = 'medium'
+            out.append({
                 'stage': 'dynamic',
                 'tool': 'pe_sieve',
                 'rule': f'pe_sieve/{_slug_rule(name)}',
-                'severity': fallback_sev,
+                'severity': sev,
                 'indicator': f'{name}={count}',
                 'label': f'{name}={count}',
-            }]
-    return []
+            })
+    return out
 
 
 def _is_system_windows_path(path):
@@ -1147,10 +1221,14 @@ def _extract_rededr_findings(block, file_info=None):
             sev, rule, ind = (
                 ('high', 'telemetry/cross-process-protect', 'VirtualProtectEx')
                 if cross
-                else ('medium', 'telemetry/self-protect', 'VirtualProtect')
+                else ('low', 'telemetry/self-protect', 'VirtualProtect')
             )
         elif op == 'suspend':
-            sev, rule, ind = ('high', 'telemetry/thread-suspend', 'SuspendThread')
+            sev, rule, ind = (
+                ('high', 'telemetry/cross-process-suspend', 'SuspendThread')
+                if cross
+                else ('low', 'telemetry/self-suspend', 'SuspendThread')
+            )
         elif op == 'allocate':
             sev, rule, ind = (
                 ('medium', 'telemetry/cross-process-alloc', 'VirtualAllocEx')
@@ -1160,7 +1238,11 @@ def _extract_rededr_findings(block, file_info=None):
         elif op == 'read':
             sev, rule, ind = ('low', 'telemetry/readvm', 'ReadProcessMemory')
         elif op == 'map':
-            sev, rule, ind = ('medium', 'telemetry/map-view', 'MapViewOfFile')
+            sev, rule, ind = (
+                ('medium', 'telemetry/cross-process-map', 'MapViewOfFile')
+                if cross
+                else ('low', 'telemetry/map-view', 'MapViewOfFile')
+            )
         else:
             continue
 
@@ -1173,7 +1255,7 @@ def _extract_rededr_findings(block, file_info=None):
             'tool': 'telemetry',
             'rule': rule,
             'severity': sev,
-            'indicator': ind,
+            'indicator': f'{ind}:{target}' if target else ind,
             'label': ind,
         })
         mem_count += 1
@@ -1189,6 +1271,7 @@ def _extract_rededr_findings(block, file_info=None):
         caller = _as_int(ev.get('caller_pid'))
         target = _as_int(ev.get('target_pid'))
         access = _as_int(ev.get('desired_access'))
+        remote = target != 0 and caller != 0 and target != caller
         if event_id == 3 and 'symlink' not in seen_audit:
             seen_audit.add('symlink')
             out.append({
@@ -1205,7 +1288,7 @@ def _extract_rededr_findings(block, file_info=None):
                 'stage': 'dynamic',
                 'tool': 'telemetry',
                 'rule': 'telemetry/thread-context',
-                'severity': 'high',
+                'severity': 'high' if (remote or target == 0) else 'medium',
                 'indicator': 'SetContextThread',
                 'label': 'SetContextThread',
             })
@@ -1215,20 +1298,34 @@ def _extract_rededr_findings(block, file_info=None):
                 'stage': 'dynamic',
                 'tool': 'telemetry',
                 'rule': 'telemetry/thread-access',
-                'severity': 'medium',
+                'severity': 'medium' if remote else 'low',
                 'indicator': 'OpenThread',
                 'label': 'OpenThread',
             })
         elif event_id == 5 and 'openprocess' not in seen_audit:
-            remote = target != 0 and caller != 0 and target != caller
-            risky = access != 0 and (access & 0x1F0FFF) == 0x1F0FFF
-            if remote or risky:
+            # PROCESS_VM_WRITE (0x20) | PROCESS_VM_OPERATION (0x08) |
+            # PROCESS_CREATE_THREAD (0x02) | PROCESS_ALL_ACCESS (0x1F0FFF).
+            risky = access != 0 and (
+                (access & 0x1F0FFF) == 0x1F0FFF
+                or (access & 0x002A) != 0
+            )
+            if remote and risky:
                 seen_audit.add('openprocess')
                 out.append({
                     'stage': 'dynamic',
                     'tool': 'telemetry',
                     'rule': 'telemetry/process-access',
                     'severity': 'high',
+                    'indicator': 'OpenProcess',
+                    'label': 'OpenProcess',
+                })
+            elif remote:
+                seen_audit.add('openprocess')
+                out.append({
+                    'stage': 'dynamic',
+                    'tool': 'telemetry',
+                    'rule': 'telemetry/process-query',
+                    'severity': 'low',
                     'indicator': 'OpenProcess',
                     'label': 'OpenProcess',
                 })
@@ -1248,14 +1345,14 @@ def _extract_rededr_findings(block, file_info=None):
         if key in seen_proc:
             continue
         seen_proc.add(key)
-        sev = 'medium' if (image and _is_system_windows_path(image)) else 'high'
+        child_base = os.path.basename(image.replace('\\', '/')) or 'child'
         out.append({
             'stage': 'dynamic',
             'tool': 'telemetry',
             'rule': 'telemetry/child-process',
-            'severity': sev,
-            'indicator': 'CreateProcessW',
-            'label': f'CreateProcessW ({os.path.basename(image.replace(chr(92), "/")) or "child"})',
+            'severity': 'medium',
+            'indicator': f'CreateProcessW:{child_base.lower()}',
+            'label': f'CreateProcessW ({child_base})',
         })
 
     # 5. Outbound network flows (up to 5).
@@ -1275,7 +1372,7 @@ def _extract_rededr_findings(block, file_info=None):
             'tool': 'telemetry',
             'rule': 'telemetry/network',
             'severity': 'medium',
-            'indicator': 'connect',
+            'indicator': f'{proto}:{remote}',
             'label': f'network {proto} {remote}',
         })
         if len(seen_net) >= 5:
@@ -1306,7 +1403,7 @@ def _extract_rededr_findings(block, file_info=None):
             'tool': 'telemetry',
             'rule': 'telemetry/file-write',
             'severity': 'medium',
-            'indicator': ind,
+            'indicator': f'{ind}:{low}',
             'label': ind,
         })
         if len(seen_files) >= 5:
@@ -1405,7 +1502,7 @@ def _extract_pe_info_findings(pe_info):
             })
 
     for imp in (pe_info.get('suspicious_imports') or [])[:64]:
-        if not isinstance(imp, dict):
+        if not isinstance(imp, dict) or imp.get('is_runtime_import'):
             continue
         fn = str(imp.get('function') or '').strip()
         if fn:
@@ -1413,7 +1510,7 @@ def _extract_pe_info_findings(pe_info):
                 'stage': 'static',
                 'tool': 'pe-info',
                 'rule': 'pe/import',
-                'severity': 'medium',
+                'severity': 'low',
                 'indicator': fn,
                 'label': f'import {fn}',
             })
@@ -1431,7 +1528,7 @@ def _extract_pe_info_findings(pe_info):
                 'stage': 'static',
                 'tool': 'pe-info',
                 'rule': 'pe/entropy',
-                'severity': 'high',
+                'severity': 'medium',
                 'indicator': name,
                 'label': f'section {name} entropy {entropy:.2f}',
             })

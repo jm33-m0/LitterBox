@@ -84,9 +84,9 @@ function riskConfidence(ra) {
 }
 
 function confidenceLevel(conf) {
-    if (conf >= 0.75) return 'Critical';
-    if (conf >= 0.45) return 'High';
-    if (conf >= 0.05) return 'Medium';
+    if (conf >= 0.90) return 'Critical';
+    if (conf >= 0.70) return 'High';
+    if (conf >= 0.40) return 'Medium';
     return 'Low';
 }
 
@@ -278,7 +278,7 @@ function updateProcessStats() {
     elements.totalProcesses.textContent = processes.length;
     
     const highRiskCount = processes.filter(p => 
-        p.risk_assessment && riskConfidence(p.risk_assessment) >= 0.45
+        p.risk_assessment && riskConfidence(p.risk_assessment) >= 0.70
     ).length;
     
     if (elements.highRiskProcesses) {

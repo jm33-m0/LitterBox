@@ -41,7 +41,7 @@ _EDR_PREFIX = 'edr_'
 _EDR_SUFFIX = '_results.json'
 
 CACHE_FILE = '_summary_cache.json'
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 
 
 def get_cached(item_path: str) -> Optional[dict]:
