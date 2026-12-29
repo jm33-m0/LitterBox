@@ -200,6 +200,11 @@ def api_risk_assessment(target):
         'score_model': risk_data.get('score_model', 'clean'),
         'threshold': risk_data.get('threshold', 0.0),
         'detection_score': risk_data.get('detection_score', 0.0),
+        'detection_level': risk_data.get('detection_level', 'Low'),
+        'memory_score': risk_data.get('memory_score', 0.0),
+        'memory_level': risk_data.get('memory_level', 'Low'),
+        'memory_buckets': risk_data.get('memory_buckets', []),
+        'memory_factors': risk_data.get('memory_factors', []),
         'hygiene_score': risk_data.get('hygiene_score', 0.0),
         'buckets': risk_data.get('buckets', []),
     })

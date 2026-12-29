@@ -71,6 +71,7 @@
             <select id="filterType" class="lb-select" style="width: auto; min-width: 120px;">
                 <option value="all">All Types</option>
                 <option value="exe">.exe</option>
+                <option value="dll">.dll</option>
                 <option value="bin">.bin</option>
                 <option value="docx">.docx</option>
                 <option value="xlsx">.xlsx</option>
@@ -208,7 +209,10 @@
             </div>
         </td>
         <td>
-            <span data-field="fileRisk" style="display: inline-block; min-width: 70px;"></span>
+            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+                <span data-field="fileRisk" style="display: inline-block; min-width: 70px;"></span>
+                <span data-field="fileMemoryRisk" class="hidden" style="font-size: 11px;"></span>
+            </div>
             <div data-field="fileEntropy" class="lb-muted" style="font-size: 11px; margin-top: 2px;"></div>
         </td>
         <td><span data-field="fileSize" class="lb-mono lb-dim" style="font-size: 12px;"></span></td>
@@ -270,7 +274,12 @@
         </td>
         <td><span data-field="pid" class="lb-mono"></span></td>
         <td><span data-field="processArch" class="lb-dim"></span></td>
-        <td><span data-field="processRisk" style="display: inline-block; min-width: 70px;"></span></td>
+        <td>
+            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+                <span data-field="processRisk" style="display: inline-block; min-width: 70px;"></span>
+                <span data-field="processMemoryRisk" class="hidden" style="font-size: 11px;"></span>
+            </div>
+        </td>
         <td>
             <div style="display: flex; gap: 4px;">
                 <button data-action="view" class="lb-btn lb-btn-ghost" style="padding: 4px 8px;" title="View">

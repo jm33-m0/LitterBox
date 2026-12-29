@@ -1,18 +1,22 @@
 # app/utils/risk_analyzer.py
 """Detection confidence scoring for file, process, and BYOVD driver analyses.
 
-For file and process analyses, this implements the normalized [0, 1)
-severity-anchored Noisy-OR scoring model used by the detection harness:
+For file and process analyses, this implements the shared normalized [0, 1)
+severity-anchored Noisy-OR scoring model with separated real-world detection,
+static hygiene, and deep memory forensics tracks:
 
-  1. Endpoint ML classifier probability (e.g. Elastic ``endpointpe-v4-model``)
-     when an EDR alert carries a malware classification score > 0.
-  2. ``findings/detection``: active runtime, EDR, AV (CheckPLZ), dynamic YARA,
-     memory scanner (HSB, Moneta, Patriot, PE-Sieve), and RedEdr telemetry
-     findings combined across independent sensor buckets via Noisy-OR, with
-     cross-analyzer memory region deduplication by canonical hex base address.
-  3. ``findings/hygiene``: static hygiene findings (static YARA, PE checksum,
-     suspicious imports, high-entropy sections, PE notes) used only when no
-     endpoint ML verdict or active detection fired.
+  5. Endpoint ML classifier probability (e.g. Elastic ``endpointpe-v4-model``)
+     when an EDR alert carries an above-threshold malware classification score.
+  4. ``findings/detection``: actionable (medium/high/critical) real-world EDR,
+     AV (Defender / CheckPLZ), dynamic YARA, and behavioral telemetry findings.
+  3. ``findings/hygiene``: actionable static hygiene findings (static YARA, PE
+     checksum, high-entropy sections, PE notes).
+  2. ``findings/memory``: actionable deep memory-scanner findings (HSB, Moneta,
+     Patriot, PE-Sieve) deduplicated across analyzers by canonical hex region
+     base, scored independently so memory scanners never inflate real-world
+     detection scores.
+  1. ``findings/low``: residual non-actionable low-severity findings only.
+  0. ``clean``: zero findings.
 
 BYOVD driver (``.sys``) analyses retain their 0-100 exploitation-potential
 scale.
@@ -29,6 +33,8 @@ import re
 
 SCORE_MODEL_FINDINGS_DETECTION = 'findings/detection'
 SCORE_MODEL_FINDINGS_HYGIENE = 'findings/hygiene'
+SCORE_MODEL_FINDINGS_MEMORY = 'findings/memory'
+SCORE_MODEL_FINDINGS_LOW = 'findings/low'
 SCORE_MODEL_CLEAN = 'clean'
 
 FINDINGS_EXTRA_WEIGHT_SCALE = 8.0
@@ -40,18 +46,20 @@ SEVERITY_WEIGHTS = {
     'low': 0.5,
 }
 
+_ACTIONABLE_SEVERITIES = frozenset({'critical', 'high', 'medium'})
+
 # (anchor, ceiling) per maximum severity in a sensor bucket.
-# Calibrated to CVSS v3/v4 and Elastic Security canonical risk_score bands
-# (Low=21 -> <0.40, Medium=47 -> 0.40-0.69, High=73 -> 0.70-0.89, Critical=99 -> >=0.90):
-#   - low:      0.05 -> 0.25 (stays Low; multiple low signals remain Low)
-#   - medium:   0.20 -> 0.55 (isolated medium = 0.20 Low; clustered mediums = Medium)
-#   - high:     0.70 -> 0.85 (confirmed high detection = High; 2 independent highs -> Critical)
-#   - critical: 0.90 -> 0.98 (confirmed AV/EDR verdict = Critical)
+# Shared non-inflated bands synchronized with emp3r0r/rounds/score.go
+# (Low <0.40, Medium 0.40-0.69, High 0.70-0.89, Critical >=0.90):
+#   - low:      0.05 -> 0.25 (multiple lows remain Low)
+#   - medium:   0.20 -> 0.50 (isolated medium = 0.20 Low; clustered mediums = Medium)
+#   - high:     0.55 -> 0.78 (single high = 0.55 Medium; 2 independent highs = 0.798 High; 3 = Critical)
+#   - critical: 0.90 -> 0.98 (confirmed AV/EDR/Defender/CheckPLZ verdict = Critical)
 SEVERITY_BANDS = (
-    (10.0, 0.90, 0.98),  # critical -> Critical
-    (4.0, 0.70, 0.85),   # high     -> High
-    (1.5, 0.20, 0.55),   # medium   -> Low (isolated) to Medium (clustered)
-    (0.0, 0.05, 0.25),   # low      -> Low
+    (10.0, 0.90, 0.98),  # critical -> Critical (>= 0.90)
+    (4.0,  0.55, 0.78),  # high     -> Medium/High
+    (1.5,  0.20, 0.50),  # medium   -> Low (isolated) to Medium (clustered)
+    (0.0,  0.05, 0.25),  # low      -> Low
 )
 
 _SEVERITY_RANK = {
@@ -251,13 +259,19 @@ def assess_detection(analysis_type='process', file_info=None,
             byovd_risk, byovd_factors = _calculate_byovd_risk(byovd_results)
             score = round(min(max(byovd_risk, 0), 100), 1)
             conf = round(score / 100.0, 3)
+            level = get_risk_level(score)
             return {
                 'score': score,
                 'confidence': conf,
                 'score_model': 'byovd',
                 'threshold': 0.0,
-                'level': get_risk_level(score),
+                'level': level,
                 'detection_score': conf,
+                'detection_level': level,
+                'memory_score': 0.0,
+                'memory_level': 'Low',
+                'memory_buckets': [],
+                'memory_factors': [],
                 'hygiene_score': 0.0,
                 'buckets': [],
                 'factors': [f"BYOVD: {factor}" for factor in byovd_factors],
@@ -269,18 +283,27 @@ def assess_detection(analysis_type='process', file_info=None,
             'threshold': 0.0,
             'level': 'Low',
             'detection_score': 0.0,
+            'detection_level': 'Low',
+            'memory_score': 0.0,
+            'memory_level': 'Low',
+            'memory_buckets': [],
+            'memory_factors': [],
             'hygiene_score': 0.0,
             'buckets': [],
             'factors': ['No BYOVD analysis available'],
         }
 
-    # 1. Endpoint ML classifier verdict takes top priority when present.
+    # 1. Endpoint ML classifier verdict takes top priority when above threshold.
     ml_model, ml_score, ml_threshold, ml_profile = _extract_edr_malware_verdict(
         edr_results
     )
 
-    # 2. Collect structured findings across all available sources.
+    # 2. Collect structured findings separated into three tracks:
+    #    - det_findings: real-world EDR, AV (Defender/CheckPLZ), dynamic YARA, telemetry
+    #    - mem_findings: deep memory forensics (Moneta, PE-Sieve, Patriot, HSB)
+    #    - hyg_findings: static hygiene (static YARA, PE metadata)
     det_findings = []
+    mem_findings = []
     hyg_findings = []
 
     if edr_results:
@@ -292,24 +315,27 @@ def assess_detection(analysis_type='process', file_info=None,
         hyg_findings.extend(s_hyg)
 
     if dynamic_results:
-        det_findings.extend(_extract_dynamic_findings(dynamic_results, file_info))
+        d_det, d_mem = _extract_dynamic_findings(dynamic_results, file_info)
+        det_findings.extend(d_det)
+        mem_findings.extend(d_mem)
 
     if analysis_type == 'file' and file_info and file_info.get('pe_info'):
         hyg_findings.extend(_extract_pe_info_findings(file_info['pe_info']))
 
-    det_conf, det_buckets = _score_findings(det_findings, is_detection=True)
-    hyg_conf, hyg_buckets = _score_findings(hyg_findings, is_detection=False)
+    det_conf, det_buckets = _score_findings(det_findings, dedup_regions=False)
+    hyg_conf, hyg_buckets = _score_findings(hyg_findings, dedup_regions=False)
+    mem_conf, mem_buckets = _score_findings(mem_findings, dedup_regions=True)
+    mem_factors = _format_bucket_factors(mem_buckets, prefix_mode='memory')
 
     ml_conf = min(max(ml_score, 0.0), 1.0) if ml_score > 0 else 0.0
-    ml_meets_threshold = (ml_threshold <= 0.0) or (ml_conf >= ml_threshold)
-    det_is_low_noise_only = bool(det_buckets) and all(
-        b.get('max_severity') == 'low' for b in det_buckets
+    ml_meets_threshold = ml_conf > 0.0 and (
+        (ml_threshold <= 0.0) or (ml_conf >= ml_threshold)
     )
+    det_actionable = _buckets_have_actionable(det_buckets)
+    hyg_actionable = _buckets_have_actionable(hyg_buckets)
+    mem_actionable = _buckets_have_actionable(mem_buckets)
 
-    if ml_conf > 0 and (
-        (ml_meets_threshold and ml_conf >= det_conf)
-        or (det_conf == 0.0 and hyg_conf == 0.0)
-    ):
+    if ml_meets_threshold and ml_conf >= det_conf:
         confidence = ml_conf
         score_model = ml_model
         threshold = round(ml_threshold, 3) if ml_threshold > 0 else 0.0
@@ -317,18 +343,37 @@ def assess_detection(analysis_type='process', file_info=None,
         factors = _format_ml_factors(
             ml_profile, ml_model, confidence, threshold, det_buckets
         )
-    elif det_conf > 0 and not (det_is_low_noise_only and hyg_conf > det_conf):
+    elif det_actionable:
         confidence = max(det_conf, ml_conf) if ml_meets_threshold else det_conf
         score_model = SCORE_MODEL_FINDINGS_DETECTION
-        threshold = round(ml_threshold, 3) if (ml_conf > 0 and ml_threshold > 0) else 0.0
+        threshold = (
+            round(ml_threshold, 3)
+            if (ml_meets_threshold and ml_threshold > 0)
+            else 0.0
+        )
         active_buckets = det_buckets
-        factors = _format_bucket_factors(det_buckets, is_detection=True)
-    elif hyg_conf > 0:
+        factors = _format_bucket_factors(det_buckets, prefix_mode='detection')
+    elif mem_actionable and (not hyg_actionable or mem_conf > hyg_conf):
+        confidence = mem_conf
+        score_model = SCORE_MODEL_FINDINGS_MEMORY
+        threshold = 0.0
+        active_buckets = mem_buckets
+        factors = mem_factors
+    elif hyg_actionable:
         confidence = hyg_conf
         score_model = SCORE_MODEL_FINDINGS_HYGIENE
         threshold = 0.0
         active_buckets = hyg_buckets
-        factors = _format_bucket_factors(hyg_buckets, is_detection=False)
+        factors = _format_bucket_factors(hyg_buckets, prefix_mode='hygiene')
+    elif det_conf > 0.0 or hyg_conf > 0.0 or mem_conf > 0.0:
+        low_conf, low_buckets = _score_findings(
+            det_findings + hyg_findings + mem_findings, dedup_regions=True
+        )
+        confidence = low_conf
+        score_model = SCORE_MODEL_FINDINGS_LOW
+        threshold = 0.0
+        active_buckets = low_buckets
+        factors = _format_bucket_factors(low_buckets, prefix_mode='detection')
     else:
         confidence = 0.0
         score_model = SCORE_MODEL_CLEAN
@@ -338,6 +383,8 @@ def assess_detection(analysis_type='process', file_info=None,
 
     conf_rounded = round(confidence, 3)
     score_pct = round(confidence * 100.0, 1)
+    det_rounded = round(det_conf, 3)
+    mem_rounded = round(mem_conf, 3)
 
     return {
         'score': score_pct,
@@ -345,7 +392,12 @@ def assess_detection(analysis_type='process', file_info=None,
         'score_model': score_model,
         'threshold': threshold,
         'level': get_confidence_level(conf_rounded),
-        'detection_score': round(det_conf, 3),
+        'detection_score': det_rounded,
+        'detection_level': get_confidence_level(det_rounded),
+        'memory_score': mem_rounded,
+        'memory_level': get_confidence_level(mem_rounded),
+        'memory_buckets': mem_buckets,
+        'memory_factors': mem_factors,
         'hygiene_score': round(hyg_conf, 3),
         'buckets': active_buckets,
         'factors': factors,
@@ -482,7 +534,11 @@ def _weight_to_severity(weight):
     return 'info'
 
 
-def _score_findings(findings, is_detection=True):
+def _buckets_have_actionable(buckets):
+    return any(b.get('max_severity') in _ACTIONABLE_SEVERITIES for b in (buckets or []))
+
+
+def _score_findings(findings, dedup_regions=False):
     """Deduplicate findings, compute per-bucket confidence, and combine via Noisy-OR."""
     dedup = {}
     for idx, f in enumerate(findings):
@@ -495,8 +551,8 @@ def _score_findings(findings, is_detection=True):
             continue
 
         bucket = _normalize_bucket_name(f.get('tool'))
-        region = _normalize_hex_key(f.get('region_base')) if is_detection else ''
-        if is_detection and region:
+        region = _normalize_hex_key(f.get('region_base')) if dedup_regions else ''
+        if dedup_regions and region:
             key = f'region:{region}'
             resolved_bucket = 'memory'
         else:
@@ -610,10 +666,15 @@ def _format_sev_counts(severities):
     return ', '.join(parts)
 
 
-def _format_bucket_factors(buckets, is_detection=True):
+def _format_bucket_factors(buckets, prefix_mode='detection'):
     factors = []
     for b in buckets:
-        prefix = b['stage'] if is_detection else 'Hygiene'
+        if prefix_mode == 'hygiene':
+            prefix = 'Hygiene'
+        elif prefix_mode == 'memory':
+            prefix = 'Memory'
+        else:
+            prefix = b['stage']
         sev_summary = _format_sev_counts(b['severities'])
         detail = ', '.join(b['highlights'])
         if b['bucket'] == 'memory' and b.get('tools'):
@@ -639,7 +700,7 @@ def _format_ml_factors(profile, ml_model, score, threshold, det_buckets):
         )
     else:
         header = f"EDR: [{profile}] {score:.3f} ({ml_model})"
-    return [header] + _format_bucket_factors(det_buckets, is_detection=True)
+    return [header] + _format_bucket_factors(det_buckets, prefix_mode='detection')
 
 
 # ---------------------------------------------------------------------------
@@ -763,7 +824,7 @@ def _extract_static_findings(static_results):
     if not isinstance(static_results, dict):
         return det, hyg
 
-    # CheckPLZ AV verdicts are active detections (matching parseCheckPlz).
+    # CheckPLZ AV verdicts are confirmed detections (critical, matching Defender/EDR AV verdicts).
     checkplz = static_results.get('checkplz')
     if isinstance(checkplz, dict):
         cp_findings = checkplz.get('findings')
@@ -775,7 +836,7 @@ def _extract_static_findings(static_results):
                         'stage': 'edr',
                         'tool': 'checkplz',
                         'rule': key,
-                        'severity': 'high',
+                        'severity': 'critical',
                         'indicator': threat,
                         'label': f'CheckPLZ {threat}',
                     })
@@ -825,42 +886,43 @@ def _yara_match_findings(match, stage='dynamic'):
 
 
 def _extract_dynamic_findings(dynamic_results, file_info=None):
+    """Return ``(det_findings, mem_findings)`` separating real-world detection
+    signals (dynamic YARA, RedEdr Defender/telemetry) from deep memory
+    forensics (HSB, Patriot, Moneta, PE-Sieve)."""
     if not isinstance(dynamic_results, dict):
-        return []
-    out = []
+        return [], []
+    det = []
+    mem = []
 
-    # Dynamic YARA
+    # Dynamic YARA (real-world detection)
     yara = dynamic_results.get('yara')
     if isinstance(yara, dict):
         for match in yara.get('matches') or []:
-            out.extend(_yara_match_findings(match, stage='dynamic'))
-
-    # HSB
-    hsb = dynamic_results.get('hsb')
-    if isinstance(hsb, dict):
-        out.extend(_extract_hsb_findings(hsb))
-
-    # Patriot
-    patriot = dynamic_results.get('patriot')
-    if isinstance(patriot, dict):
-        out.extend(_extract_patriot_findings(patriot))
-
-    # Moneta
-    moneta = dynamic_results.get('moneta')
-    if isinstance(moneta, dict):
-        out.extend(_extract_moneta_findings(moneta))
-
-    # PE-Sieve
-    pe_sieve = dynamic_results.get('pe_sieve') or dynamic_results.get('pe-sieve')
-    if isinstance(pe_sieve, dict):
-        out.extend(_extract_pe_sieve_findings(pe_sieve))
+            det.extend(_yara_match_findings(match, stage='dynamic'))
 
     # RedEdr (Defender verdicts + ETW-TI + audit API + process/network/file/image)
     rededr = dynamic_results.get('rededr')
     if isinstance(rededr, dict):
-        out.extend(_extract_rededr_findings(rededr, file_info))
+        det.extend(_extract_rededr_findings(rededr, file_info))
 
-    return out
+    # Deep memory scanners (independent Memory Forensics track)
+    hsb = dynamic_results.get('hsb')
+    if isinstance(hsb, dict):
+        mem.extend(_extract_hsb_findings(hsb))
+
+    patriot = dynamic_results.get('patriot')
+    if isinstance(patriot, dict):
+        mem.extend(_extract_patriot_findings(patriot))
+
+    moneta = dynamic_results.get('moneta')
+    if isinstance(moneta, dict):
+        mem.extend(_extract_moneta_findings(moneta))
+
+    pe_sieve = dynamic_results.get('pe_sieve') or dynamic_results.get('pe-sieve')
+    if isinstance(pe_sieve, dict):
+        mem.extend(_extract_pe_sieve_findings(pe_sieve))
+
+    return det, mem
 
 
 def _extract_hsb_findings(block):
@@ -934,7 +996,7 @@ def _extract_patriot_findings(block):
 
 def _moneta_annotation_relevant(annotation):
     lower = str(annotation or '').strip().lower()
-    if not lower:
+    if not lower or 'unsigned module' in lower:
         return False
     return (
         'abnormal' in lower
@@ -944,7 +1006,6 @@ def _moneta_annotation_relevant(annotation):
         or 'inconsistent' in lower
         or 'missing peb' in lower
         or 'mismatching peb' in lower
-        or 'unsigned module' in lower
     )
 
 
@@ -1010,17 +1071,18 @@ def _extract_moneta_findings(block):
             m = _REGION_HEADER_RE.match(parts[0].strip())
             if not m:
                 continue
-            base_hex = m.group(1).lower()
+            base_hex = _normalize_hex_key(m.group(1))
             col1 = parts[1].strip()
             annotation = ' | '.join(p.strip() for p in parts[2:] if p.strip())
             if not _moneta_annotation_relevant(annotation):
                 continue
+            ind_prefix = f'0x{base_hex} ' if base_hex else ''
             out.append({
                 'stage': 'dynamic',
                 'tool': 'moneta',
                 'rule': f'moneta/{_slug_rule(annotation)}',
                 'severity': _moneta_severity(annotation, perms=col1, explicit_sev=explicit_sev),
-                'indicator': f'0x{base_hex} {annotation}',
+                'indicator': f'{ind_prefix}{annotation}',
                 'region_base': base_hex,
                 'label': annotation,
             })
@@ -1410,6 +1472,7 @@ def _extract_rededr_findings(block, file_info=None):
             break
 
     # 7. Non-system image loads (up to 5).
+    md5_prefix = str((file_info or {}).get('md5') or '').strip().lower()
     seen_imgs = set()
     for ev in findings_obj.get('image_loads') or []:
         if not isinstance(ev, dict):
@@ -1418,14 +1481,19 @@ def _extract_rededr_findings(block, file_info=None):
         if not img or _is_system_windows_path(img):
             continue
         low = img.lower()
+        base = os.path.basename(img.replace('\\', '/')) or img
+        base_low = base.lower()
+        if base_low == 'dll_runner.exe':
+            continue
         if payload_image and low == payload_image:
             continue
-        if orig_name and low.endswith(orig_name):
+        if (orig_name and low.endswith(orig_name)) or (
+            md5_prefix and base_low.startswith(f'{md5_prefix}_')
+        ):
             continue
         if low in seen_imgs:
             continue
         seen_imgs.add(low)
-        base = os.path.basename(img.replace('\\', '/')) or img
         out.append({
             'stage': 'dynamic',
             'tool': 'telemetry',

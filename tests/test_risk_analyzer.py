@@ -1,4 +1,4 @@
-"""Unit tests for the CVSS/SOC-calibrated Noisy-OR + Endpoint-ML detection scoring system."""
+"""Unit tests for the shared non-inflated two-track Noisy-OR + Endpoint-ML detection scoring system."""
 
 import json
 import math
@@ -16,6 +16,8 @@ from app.utils.risk_analyzer import (  # noqa: E402
     SCORE_MODEL_CLEAN,
     SCORE_MODEL_FINDINGS_DETECTION,
     SCORE_MODEL_FINDINGS_HYGIENE,
+    SCORE_MODEL_FINDINGS_LOW,
+    SCORE_MODEL_FINDINGS_MEMORY,
     _normalize_severity,
     assess_detection,
     calculate_risk,
@@ -31,19 +33,22 @@ class TestNoisyORDetectionScoring(unittest.TestCase):
         self.assertEqual(res['score'], 0.0)
         self.assertEqual(res['score_model'], SCORE_MODEL_CLEAN)
         self.assertEqual(res['level'], 'Low')
+        self.assertEqual(res['detection_score'], 0.0)
+        self.assertEqual(res['memory_score'], 0.0)
         self.assertEqual(res['buckets'], [])
         self.assertEqual(res['factors'], [])
 
     def test_single_severity_anchors_and_soc_bands(self):
-        # Single HSB finding at each severity matches CVSS/SOC-calibrated anchors:
-        # low=0.050 (Low), single medium=0.200 (Low), high=0.700 (High), critical=0.900 (Critical).
+        # Single HSB finding (memory track) at each severity matches shared non-inflated anchors:
+        # low=0.050 (Low -> findings/low), medium=0.200 (Low -> findings/memory),
+        # high=0.550 (Medium -> findings/memory), critical=0.900 (Critical -> findings/memory).
         expected = [
-            ('LOW', 0.050, 'Low'),
-            ('MID', 0.200, 'Low'),
-            ('HIGH', 0.700, 'High'),
-            ('CRITICAL', 0.900, 'Critical'),
+            ('LOW', 0.050, 'Low', SCORE_MODEL_FINDINGS_LOW),
+            ('MID', 0.200, 'Low', SCORE_MODEL_FINDINGS_MEMORY),
+            ('HIGH', 0.550, 'Medium', SCORE_MODEL_FINDINGS_MEMORY),
+            ('CRITICAL', 0.900, 'Critical', SCORE_MODEL_FINDINGS_MEMORY),
         ]
-        for hsb_sev, want_conf, want_level in expected:
+        for hsb_sev, want_conf, want_level, want_model in expected:
             dyn = {
                 'hsb': {
                     'findings': {
@@ -59,13 +64,15 @@ class TestNoisyORDetectionScoring(unittest.TestCase):
                 },
             }
             res = assess_detection(analysis_type='file', dynamic_results=dyn)
-            self.assertEqual(res['score_model'], SCORE_MODEL_FINDINGS_DETECTION)
+            self.assertEqual(res['score_model'], want_model)
             self.assertAlmostEqual(res['confidence'], want_conf, places=3)
+            self.assertAlmostEqual(res['memory_score'], want_conf, places=3)
+            self.assertEqual(res['detection_score'], 0.0)
             self.assertEqual(res['level'], want_level)
 
     def test_clustered_medium_findings_reach_medium_band(self):
-        # 6 distinct medium findings in one bucket: extra = 5 * 1.5 = 7.5
-        # conf = 0.20 + 0.35 * (1 - exp(-7.5 / 8.0)) ~= 0.413 -> Medium (>= 0.40).
+        # 7 distinct medium findings in one bucket: extra = 6 * 1.5 = 9.0
+        # conf = 0.20 + (0.50 - 0.20) * (1 - exp(-9.0 / 8.0)) ~= 0.403 -> Medium (>= 0.40).
         dyn = {
             'hsb': {
                 'findings': {
@@ -73,22 +80,23 @@ class TestNoisyORDetectionScoring(unittest.TestCase):
                         'pid': 100,
                         'findings': [
                             {'type': f'MediumRule_{i}', 'severity': 'MID'}
-                            for i in range(6)
+                            for i in range(7)
                         ],
                     }],
                 },
             },
         }
         res = assess_detection(analysis_type='file', dynamic_results=dyn)
-        want = 0.20 + (0.55 - 0.20) * (1.0 - math.exp(-7.5 / FINDINGS_EXTRA_WEIGHT_SCALE))
+        want = 0.20 + (0.50 - 0.20) * (1.0 - math.exp(-9.0 / FINDINGS_EXTRA_WEIGHT_SCALE))
+        self.assertEqual(res['score_model'], SCORE_MODEL_FINDINGS_MEMORY)
         self.assertAlmostEqual(res['confidence'], round(want, 3), places=3)
         self.assertEqual(res['level'], 'Medium')
 
     def test_within_bucket_diminishing_returns_and_cross_bucket_noisy_or(self):
-        # Bucket 1 (hsb): 2 HIGH findings -> max=4.0, raw=8.0, extra=4.0
-        #   conf_hsb = 0.70 + (0.85 - 0.70) * (1 - exp(-4.0 / 8.0))
-        # Bucket 2 (memory): 1 MEDIUM finding -> conf_mem = 0.20
-        # Combined Noisy-OR = 1 - (1 - conf_hsb) * (1 - conf_mem)
+        # Memory track combines HSB (2 HIGH) + memory (1 MEDIUM) via Noisy-OR:
+        #   conf_hsb = 0.55 + (0.78 - 0.55) * (1 - exp(-4.0 / 8.0)) = 0.6405
+        #   conf_mem = 0.20
+        #   Combined = 1 - (1 - conf_hsb) * (1 - conf_mem) = 0.7124
         dyn = {
             'hsb': {
                 'findings': {
@@ -113,20 +121,25 @@ class TestNoisyORDetectionScoring(unittest.TestCase):
             },
         }
         res = assess_detection(analysis_type='file', dynamic_results=dyn)
-        conf_hsb = 0.70 + (0.85 - 0.70) * (1.0 - math.exp(-4.0 / FINDINGS_EXTRA_WEIGHT_SCALE))
+        conf_hsb = 0.55 + (0.78 - 0.55) * (1.0 - math.exp(-4.0 / FINDINGS_EXTRA_WEIGHT_SCALE))
         conf_mem = 0.20
         want = 1.0 - (1.0 - conf_hsb) * (1.0 - conf_mem)
+        self.assertEqual(res['score_model'], SCORE_MODEL_FINDINGS_MEMORY)
         self.assertAlmostEqual(res['confidence'], round(want, 3), places=3)
+        self.assertAlmostEqual(res['memory_score'], round(want, 3), places=3)
         self.assertEqual(res['score'], round(want * 100.0, 1))
         self.assertEqual([b['bucket'] for b in res['buckets']], ['hsb', 'memory'])
 
     def test_cross_analyzer_memory_region_dedupes_into_single_memory_bucket(self):
         # Moneta, PE-Sieve, and Patriot all reporting 0x7ff600001000 collapse into
-        # one single region:7ff600001000 entry in the 'memory' bucket (HIGH -> 0.700).
+        # one single region:7ff600001000 entry in the 'memory' bucket (HIGH -> 0.550).
         dyn = {
             'moneta': {
                 'findings': {
-                    'raw_output': '0x00007FF600001000:0x1000 | RWX | Abnormal private executable memory\n',
+                    'raw_output': (
+                        '0x00007FF600001000:0x1000 | RWX | Abnormal private executable memory\n'
+                        '0x00007FF600002000:0x1000 | RX | Unsigned module\n'
+                    ),
                 },
             },
             'pe_sieve': {
@@ -146,19 +159,81 @@ class TestNoisyORDetectionScoring(unittest.TestCase):
             },
         }
         res = assess_detection(analysis_type='file', dynamic_results=dyn)
-        self.assertEqual(res['confidence'], 0.700)
-        self.assertEqual(res['level'], 'High')
-        self.assertEqual(len(res['buckets']), 1)
-        self.assertEqual(res['buckets'][0]['bucket'], 'memory')
-        self.assertEqual(res['buckets'][0]['count'], 1)
+        self.assertEqual(res['score_model'], SCORE_MODEL_FINDINGS_MEMORY)
+        self.assertEqual(res['confidence'], 0.550)
+        self.assertEqual(res['memory_score'], 0.550)
+        self.assertEqual(res['detection_score'], 0.0)
+        self.assertEqual(res['level'], 'Medium')
+        self.assertEqual(len(res['memory_buckets']), 1)
+        self.assertEqual(res['memory_buckets'][0]['bucket'], 'memory')
+        self.assertEqual(res['memory_buckets'][0]['count'], 1)
         self.assertEqual(
-            set(res['buckets'][0]['tools']),
+            set(res['memory_buckets'][0]['tools']),
             {'moneta', 'pe_sieve', 'patriot'},
         )
 
-    def test_memory_implants_outscore_benign_telemetry(self):
-        # PE-Sieve counter fallback for implanted_pe + replaced must score High (>= 0.70)
-        # and include all non-zero counters (not stop at the first one).
+    def test_memory_scanners_do_not_inflate_real_world_detection_score(self):
+        # 3 high real-world telemetry findings (OpenProcess + SetContextThread +
+        # cross-process SuspendThread) + deep memory forensics (Moneta/PE-Sieve/HSB):
+        # Real-world detection stays uninflated (~0.695 Medium, never Critical!),
+        # while Memory Forensics is reported separately.
+        dyn = {
+            'rededr': {
+                'findings': {
+                    'etwti_events': [
+                        {'action': 'SUSPENDRESUME', 'calling_pid': 100, 'target_pid': 200},
+                    ],
+                    'audit_api_calls': [
+                        {'event_id': 4, 'caller_pid': 100, 'target_pid': 200},
+                        {'event_id': 5, 'caller_pid': 100, 'target_pid': 200, 'desired_access': 0x1F0FFF},
+                    ],
+                },
+            },
+            'moneta': {
+                'findings': {
+                    'raw_output': '0x00007FF600001000:0x1000 | RWX | Abnormal private executable memory\n',
+                },
+            },
+            'pe_sieve': {
+                'findings': {
+                    'raw_output': 'Dumped module to: C:\\dumps\\7ff600001000.shc\n',
+                },
+            },
+            'hsb': {
+                'findings': {
+                    'detections': [{
+                        'pid': 100,
+                        'findings': [{'type': 'Suspicious Callstack', 'severity': 'HIGH'}],
+                    }],
+                },
+            },
+        }
+        res = assess_detection(analysis_type='file', dynamic_results=dyn)
+        want_det = 0.55 + (0.78 - 0.55) * (1.0 - math.exp(-8.0 / FINDINGS_EXTRA_WEIGHT_SCALE))
+        want_mem = 1.0 - (1.0 - 0.55) * (1.0 - 0.55)
+        self.assertEqual(res['score_model'], SCORE_MODEL_FINDINGS_DETECTION)
+        self.assertAlmostEqual(res['confidence'], round(want_det, 3), places=3)
+        self.assertAlmostEqual(res['detection_score'], round(want_det, 3), places=3)
+        self.assertAlmostEqual(res['memory_score'], round(want_mem, 3), places=3)
+        self.assertEqual(res['memory_level'], 'High')
+        self.assertLess(res['detection_score'], 0.90)
+
+        # Adding a real Defender ThreatFound verdict pushes Detection to Critical (>= 0.90).
+        dyn_with_def = dict(dyn)
+        dyn_with_def['rededr'] = {
+            'findings': {
+                **dyn['rededr']['findings'],
+                'defender_events': [
+                    {'category': 'threat', 'event': 'ThreatFound', 'verdict': 'Behavior:Win32/SMSDetectInWindir.A'},
+                ],
+            },
+        }
+        res_def = assess_detection(analysis_type='file', dynamic_results=dyn_with_def)
+        self.assertEqual(res_def['level'], 'Critical')
+        self.assertGreaterEqual(res_def['detection_score'], 0.95)
+
+    def test_memory_implants_and_benign_telemetry_separation(self):
+        # PE-Sieve counter fallback includes all non-zero counters in memory track.
         pesieve_dyn = {
             'pe_sieve': {
                 'findings': {
@@ -169,11 +244,11 @@ class TestNoisyORDetectionScoring(unittest.TestCase):
             },
         }
         res_ps = assess_detection(analysis_type='file', dynamic_results=pesieve_dyn)
-        self.assertEqual(res_ps['level'], 'High')
-        self.assertGreater(res_ps['confidence'], 0.70)
-        self.assertEqual(res_ps['buckets'][0]['count'], 3)
+        self.assertEqual(res_ps['score_model'], SCORE_MODEL_FINDINGS_MEMORY)
+        self.assertGreater(res_ps['memory_score'], 0.65)
+        self.assertEqual(res_ps['memory_buckets'][0]['count'], 3)
 
-        # Moneta RWX private memory must score High (0.70), not Medium.
+        # Moneta RWX private memory scores 0.550 in memory track.
         moneta_dyn = {
             'moneta': {
                 'findings': {
@@ -182,11 +257,11 @@ class TestNoisyORDetectionScoring(unittest.TestCase):
             },
         }
         res_mon = assess_detection(analysis_type='file', dynamic_results=moneta_dyn)
-        self.assertEqual(res_mon['confidence'], 0.700)
-        self.assertEqual(res_mon['level'], 'High')
+        self.assertEqual(res_mon['score_model'], SCORE_MODEL_FINDINGS_MEMORY)
+        self.assertEqual(res_mon['memory_score'], 0.550)
 
         # Benign runtime telemetry (self VirtualProtect, self SuspendThread, query-only
-        # OpenProcess, single child + single network flow) must remain Low (< 0.40).
+        # OpenProcess, single child + single network flow) remains Low (< 0.40).
         benign_telemetry = {
             'rededr': {
                 'findings': {
@@ -211,7 +286,7 @@ class TestNoisyORDetectionScoring(unittest.TestCase):
         self.assertEqual(res_benign['level'], 'Low')
         self.assertLess(res_benign['confidence'], 0.40)
 
-        # True cross-process injection primitives must score High (>= 0.70).
+        # True cross-process injection primitives (3 highs in telemetry) score ~0.695 (Medium/High).
         inject_telemetry = {
             'rededr': {
                 'findings': {
@@ -226,8 +301,8 @@ class TestNoisyORDetectionScoring(unittest.TestCase):
             },
         }
         res_inj = assess_detection(analysis_type='file', dynamic_results=inject_telemetry)
-        self.assertEqual(res_inj['level'], 'High')
-        self.assertGreaterEqual(res_inj['confidence'], 0.70)
+        self.assertGreater(res_inj['confidence'], 0.65)
+        self.assertGreater(res_inj['confidence'], res_benign['confidence'])
 
     def test_rededr_defender_verdict_and_etwti_scoring(self):
         # Defender scan events alone must score 0.
@@ -243,8 +318,8 @@ class TestNoisyORDetectionScoring(unittest.TestCase):
         }
         self.assertEqual(assess_detection(analysis_type='file', dynamic_results=scan_only)['confidence'], 0.0)
 
-        # Defender threat verdict (critical=0.900) + ETW-TI cross-process write (high=0.700)
-        # => 1 - (1 - 0.90) * (1 - 0.70) = 0.970.
+        # Defender threat verdict (critical=0.900) + ETW-TI cross-process write (high=0.550)
+        # => 1 - (1 - 0.90) * (1 - 0.55) = 0.955.
         combined = {
             'rededr': {
                 'findings': {
@@ -263,11 +338,11 @@ class TestNoisyORDetectionScoring(unittest.TestCase):
             },
         }
         res = assess_detection(analysis_type='file', dynamic_results=combined)
-        self.assertAlmostEqual(res['confidence'], 0.970, places=3)
+        self.assertAlmostEqual(res['confidence'], 0.955, places=3)
         self.assertEqual(res['level'], 'Critical')
         self.assertTrue(any('Defender threat verdict' in f for f in res['factors']))
 
-    def test_endpoint_ml_verdict_monotonic_and_harness_cleanup_excluded(self):
+    def test_endpoint_ml_verdict_and_sub_threshold_fallback(self):
         edr_only_cleanup = {
             'elastic': {
                 'profile': 'elastic',
@@ -283,7 +358,7 @@ class TestNoisyORDetectionScoring(unittest.TestCase):
         self.assertEqual(res_clean['confidence'], 0.0)
         self.assertEqual(res_clean['score_model'], SCORE_MODEL_CLEAN)
 
-        # Above-threshold ML score leads when it exceeds bucket det_conf.
+        # Above-threshold ML score leads as Tier 5.
         edr_ml = {
             'elastic': {
                 'profile': 'elastic',
@@ -313,7 +388,7 @@ class TestNoisyORDetectionScoring(unittest.TestCase):
         self.assertAlmostEqual(res_ml['threshold'], 0.580, places=3)
         self.assertEqual(res_ml['level'], 'High')
 
-        # Sub-threshold ML score must NOT suppress stronger runtime detections.
+        # Sub-threshold ML score must NOT suppress real-world detections or memory findings.
         edr_sub_ml = {
             'elastic': {
                 'profile': 'elastic',
@@ -339,14 +414,71 @@ class TestNoisyORDetectionScoring(unittest.TestCase):
         dyn_implant = {
             'pe_sieve': {'findings': {'implanted_shc': 1}},
         }
-        res_mono = assess_detection(
+        res_mem = assess_detection(
             analysis_type='file',
             edr_results=edr_sub_ml,
             dynamic_results=dyn_implant,
         )
-        self.assertEqual(res_mono['score_model'], SCORE_MODEL_FINDINGS_DETECTION)
-        self.assertGreaterEqual(res_mono['confidence'], 0.70)
-        self.assertEqual(res_mono['level'], 'High')
+        self.assertEqual(res_mem['score_model'], SCORE_MODEL_FINDINGS_MEMORY)
+        self.assertEqual(res_mem['confidence'], 0.550)
+
+        dyn_real = {
+            'rededr': {
+                'findings': {
+                    'etwti_events': [
+                        {'action': 'WRITEVM', 'calling_pid': 100, 'target_pid': 200},
+                    ],
+                },
+            },
+        }
+        res_det = assess_detection(
+            analysis_type='file',
+            edr_results=edr_sub_ml,
+            dynamic_results=dyn_real,
+        )
+        self.assertEqual(res_det['score_model'], SCORE_MODEL_FINDINGS_DETECTION)
+        self.assertGreaterEqual(res_det['confidence'], 0.55)
+
+        # Above-threshold ML (0.59 >= 0.58) must NOT lower a stronger Critical runtime detection.
+        edr_weak_ml = {
+            'elastic': {
+                'profile': 'elastic',
+                'status': 'completed',
+                'alerts': [{
+                    'severity': 'medium',
+                    'title': 'PE ML Alert',
+                    'raw': {
+                        'file': {
+                            'Ext': {
+                                'malware_classification': {
+                                    'identifier': 'endpointpe-v4-model',
+                                    'version': '4.0.74000',
+                                    'score': 0.590,
+                                    'threshold': 0.580,
+                                },
+                            },
+                        },
+                    },
+                }],
+            },
+        }
+        dyn_def = {
+            'rededr': {
+                'findings': {
+                    'defender_events': [
+                        {'category': 'threat', 'event': 'ThreatFound', 'verdict': 'Trojan:Win64/Test'},
+                    ],
+                },
+            },
+        }
+        res_strong_det = assess_detection(
+            analysis_type='file',
+            edr_results=edr_weak_ml,
+            dynamic_results=dyn_def,
+        )
+        self.assertEqual(res_strong_det['score_model'], SCORE_MODEL_FINDINGS_DETECTION)
+        self.assertGreaterEqual(res_strong_det['confidence'], 0.90)
+        self.assertEqual(res_strong_det['level'], 'Critical')
 
         # blocked_by_av without indexed alerts must score Critical (0.900).
         edr_blocked = {
@@ -360,7 +492,7 @@ class TestNoisyORDetectionScoring(unittest.TestCase):
         self.assertEqual(res_blocked['confidence'], 0.900)
         self.assertEqual(res_blocked['level'], 'Critical')
 
-    def test_hygiene_not_erased_by_low_telemetry_and_runtime_imports_skipped(self):
+    def test_hygiene_tier_and_checkplz_critical_and_low_telemetry(self):
         file_info = {
             'pe_info': {
                 'checksum_info': {
@@ -383,13 +515,14 @@ class TestNoisyORDetectionScoring(unittest.TestCase):
             file_info=file_info,
             static_results=static_res,
         )
+        # yara (high=0.55) + pe-info (2 mediums = 0.2513) -> Noisy-OR = 0.663
         self.assertEqual(hyg['score_model'], SCORE_MODEL_FINDINGS_HYGIENE)
-        self.assertGreaterEqual(hyg['confidence'], 0.70)
-        # Runtime import must have been filtered out of pe-info bucket.
+        self.assertAlmostEqual(hyg['confidence'], 0.663, places=3)
         pe_bucket = next(b for b in hyg['buckets'] if b['bucket'] == 'pe-info')
         self.assertEqual(pe_bucket['count'], 2)  # checksum + entropy only
 
-        # A single low self-alloc telemetry event must NOT wipe out the 0.70+ hygiene score.
+        # A single low self-alloc telemetry event must NOT block hygiene (Tier 3)
+        # or lock the primary model to findings/detection.
         low_dyn = {
             'rededr': {
                 'findings': {
@@ -397,6 +530,9 @@ class TestNoisyORDetectionScoring(unittest.TestCase):
                         {'action': 'ALLOCVM', 'calling_pid': 100, 'target_pid': 100},
                     ],
                 },
+            },
+            'moneta': {
+                'findings': {'total_private_rwx': 1},
             },
         }
         kept = assess_detection(
@@ -407,8 +543,47 @@ class TestNoisyORDetectionScoring(unittest.TestCase):
         )
         self.assertEqual(kept['score_model'], SCORE_MODEL_FINDINGS_HYGIENE)
         self.assertEqual(kept['confidence'], hyg['confidence'])
+        self.assertEqual(kept['memory_score'], 0.550)
 
-        # Adding CheckPLZ switches model to findings/detection and does not dilute with hygiene.
+        # Once hygiene is cleared, low self-alloc alone still allows findings/memory (Tier 2).
+        mem_only = assess_detection(
+            analysis_type='file',
+            dynamic_results=low_dyn,
+        )
+        self.assertEqual(mem_only['score_model'], SCORE_MODEL_FINDINGS_MEMORY)
+        self.assertEqual(mem_only['confidence'], 0.550)
+
+        # Stronger memory forensics (0.798 High) must not be buried by weak PE hygiene (0.200 Low).
+        weak_hygiene_info = {
+            'pe_info': {
+                'checksum_info': {
+                    'is_valid': False,
+                    'stored_checksum': 0,
+                    'calculated_checksum': 1234,
+                },
+            },
+        }
+        strong_mem_dyn = {
+            'moneta': {'findings': {'total_private_rwx': 1}},
+            'hsb': {
+                'findings': {
+                    'detections': [{
+                        'pid': 100,
+                        'findings': [{'type': 'Suspicious Callstack', 'severity': 'HIGH'}],
+                    }],
+                },
+            },
+        }
+        res_mem_over_hyg = assess_detection(
+            analysis_type='file',
+            file_info=weak_hygiene_info,
+            dynamic_results=strong_mem_dyn,
+        )
+        self.assertEqual(res_mem_over_hyg['score_model'], SCORE_MODEL_FINDINGS_MEMORY)
+        self.assertAlmostEqual(res_mem_over_hyg['confidence'], 0.798, places=3)
+        self.assertEqual(res_mem_over_hyg['level'], 'High')
+
+        # Adding CheckPLZ switches model to findings/detection at Critical (0.900).
         static_with_av = dict(static_res)
         static_with_av['checkplz'] = {'findings': {'initial_threat': 'Trojan.Generic'}}
         det = assess_detection(
@@ -417,8 +592,51 @@ class TestNoisyORDetectionScoring(unittest.TestCase):
             static_results=static_with_av,
         )
         self.assertEqual(det['score_model'], SCORE_MODEL_FINDINGS_DETECTION)
-        self.assertEqual(det['confidence'], 0.700)
+        self.assertEqual(det['confidence'], 0.900)
+        self.assertEqual(det['level'], 'Critical')
         self.assertEqual(det['buckets'][0]['bucket'], 'checkplz')
+
+    def test_cross_repo_parity_vectors(self):
+        # Exact parity vectors verified against emp3r0r rounds/round_score_test.go:
+        # 1. Single critical (Defender) = 0.900
+        # 2. 2 independent high detection buckets (dynamic YARA + telemetry) = 0.798
+        # 3. 3 independent high detection buckets (elastic + dynamic YARA + telemetry) = 0.909
+        dyn_two_high = {
+            'yara': {'matches': [{'rule': 'TestRule', 'metadata': {'severity': 'high'}}]},
+            'rededr': {
+                'findings': {
+                    'etwti_events': [
+                        {'action': 'WRITEVM', 'calling_pid': 100, 'target_pid': 200},
+                    ],
+                },
+            },
+        }
+        res2 = assess_detection(analysis_type='file', dynamic_results=dyn_two_high)
+        self.assertEqual(res2['score_model'], SCORE_MODEL_FINDINGS_DETECTION)
+        self.assertAlmostEqual(res2['confidence'], 0.798, places=3)
+        self.assertEqual(res2['level'], 'High')
+
+        edr_high = {
+            'elastic': {
+                'profile': 'elastic',
+                'status': 'completed',
+                'alerts': [{'severity': 'high', 'title': 'Memory Threat'}],
+            },
+        }
+        res3 = assess_detection(analysis_type='file', dynamic_results=dyn_two_high, edr_results=edr_high)
+        self.assertEqual(res3['score_model'], SCORE_MODEL_FINDINGS_DETECTION)
+        self.assertAlmostEqual(res3['confidence'], 0.909, places=3)
+        self.assertEqual(res3['level'], 'Critical')
+
+    def test_live_pid_process_scan_uses_memory_tier(self):
+        dyn = {
+            'moneta': {'findings': {'total_private_rwx': 1}},
+            'rededr': {},
+        }
+        res = assess_detection(analysis_type='process', dynamic_results=dyn)
+        self.assertEqual(res['score_model'], SCORE_MODEL_FINDINGS_MEMORY)
+        self.assertEqual(res['confidence'], 0.550)
+        self.assertEqual(res['memory_score'], 0.550)
 
     def test_normalize_severity_string_100_is_critical(self):
         self.assertEqual(_normalize_severity(100), 'critical')
@@ -437,8 +655,6 @@ class TestNoisyORDetectionScoring(unittest.TestCase):
         self.assertTrue(any('BYOVD:' in f for f in factors))
 
     def test_level_thresholds_match_cvss_soc_scale(self):
-        # CVSS / Elastic Security canonical bands: <0.40 Low, 0.40-0.69 Medium,
-        # 0.70-0.89 High, >=0.90 Critical.
         self.assertEqual(get_confidence_level(0.99), 'Critical')
         self.assertEqual(get_confidence_level(0.90), 'Critical')
         self.assertEqual(get_confidence_level(0.73), 'High')
@@ -454,7 +670,7 @@ class TestNoisyORDetectionScoring(unittest.TestCase):
         self.assertEqual(get_risk_level(21.0), 'Low')
         self.assertEqual(get_risk_level(0.0), 'Low')
 
-    def test_summary_cache_invalidates_unversioned_entries(self):
+    def test_summary_cache_invalidates_older_version_entries(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             src = os.path.join(tmpdir, 'file_info.json')
             with open(src, 'w', encoding='utf-8') as f:
@@ -462,15 +678,16 @@ class TestNoisyORDetectionScoring(unittest.TestCase):
             stale_cache = os.path.join(tmpdir, summary_cache.CACHE_FILE)
             with open(stale_cache, 'w', encoding='utf-8') as f:
                 json.dump({
-                    '_version': 2,
+                    '_version': 3,
                     '_sources': {'file_info.json': os.stat(src).st_mtime_ns},
                     'summary': {'risk_assessment': {'score': 40}},
                 }, f)
             self.assertIsNone(summary_cache.get_cached(tmpdir))
 
-            summary_cache.store(tmpdir, {'risk_assessment': {'confidence': 0.815}})
+            summary_cache.store(tmpdir, {'risk_assessment': {'confidence': 0.722, 'memory_score': 0.640}})
             loaded = summary_cache.get_cached(tmpdir)
-            self.assertEqual(loaded['risk_assessment']['confidence'], 0.815)
+            self.assertEqual(loaded['risk_assessment']['confidence'], 0.722)
+            self.assertEqual(loaded['risk_assessment']['memory_score'], 0.640)
 
 
 if __name__ == '__main__':

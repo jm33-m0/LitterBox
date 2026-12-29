@@ -69,6 +69,17 @@
                 {{ ra_level }}{% if ra.threshold is defined and ra.threshold %} · thr {{ "%.3f"|format(ra.threshold) }}{% endif %}
             </div>
         </div>
+        {% if ra_model != 'byovd' and ra_model != 'findings/memory' and ra.memory_score is defined and ra.memory_score > 0 %}
+        <div class="lb-col">
+            {% set mem_conf = ra.memory_score %}
+            {% set mem_level = ra.memory_level if ra.memory_level is defined else 'Low' %}
+            <div class="lb-hero-label">Memory Forensics</div>
+            <div class="lb-hero-score" style="font-size: 22px;">{{ "%.3f"|format(mem_conf) }}<span class="unit">findings/memory</span></div>
+            <div class="lb-hero-meta {% if mem_level == 'Critical' or mem_level == 'High' %}crit{% elif mem_level == 'Medium' %}medium{% else %}low{% endif %}">
+                {{ mem_level }}
+            </div>
+        </div>
+        {% endif %}
         <div class="lb-col">
             <div class="lb-hero-label">Entropy</div>
             <div class="lb-hero-score" style="font-size: 22px;">{{ "%.2f"|format(file_info.entropy) }}</div>
@@ -129,6 +140,46 @@
             </li>
             {% endfor %}
         </ul>
+        {% endif %}
+
+        {% if ra_model != 'byovd' and ra_model != 'findings/memory' and ra.memory_score is defined and ra.memory_score > 0 %}
+        {% set mem_conf = ra.memory_score %}
+        {% set mem_pct = (mem_conf * 100.0) %}
+        {% set mem_level = ra.memory_level if ra.memory_level is defined else 'Low' %}
+        <div style="margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--lb-border);">
+            <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 8px;">
+                <span class="lb-eyebrow" style="margin: 0;">Memory Forensics (Moneta / PE-Sieve / Patriot / HSB)</span>
+                <span class="lb-muted" style="font-size: 11px;">scored separately from real-world EDR/telemetry</span>
+            </div>
+            <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 10px;">
+                <span class="lb-tag {{ mem_level|lower }}">{{ mem_level }}</span>
+                <span class="lb-mono lb-strong">{{ "%.3f"|format(mem_conf) }}</span>
+                <div style="flex: 1; height: 4px; background: var(--lb-bg); border: 1px solid var(--lb-border); position: relative;">
+                    <div style="position: absolute; top: 0; left: 0; height: 100%; width: {{ "%.1f"|format(mem_pct) }}%; background: {% if mem_level == 'Critical' or mem_level == 'High' %}var(--lb-sev-critical){% elif mem_level == 'Medium' %}var(--lb-sev-medium){% else %}var(--lb-sev-low){% endif %};"></div>
+                </div>
+            </div>
+            {% if ra.memory_buckets is defined and ra.memory_buckets %}
+            <div style="display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px;">
+                {% for b in ra.memory_buckets %}
+                <div style="display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; background: var(--lb-bg); border: 1px solid var(--lb-border); font-size: 12px;">
+                    <span class="lb-mono lb-strong">{{ b.bucket }}</span>
+                    <span class="lb-tag {{ b.max_severity|lower }}" style="font-size: 10px; padding: 1px 5px;">{{ "%.3f"|format(b.confidence) }}</span>
+                    <span class="lb-muted">({{ b.count }})</span>
+                </div>
+                {% endfor %}
+            </div>
+            {% endif %}
+            {% if ra.memory_factors is defined and ra.memory_factors %}
+            <ul style="list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 4px;">
+                {% for factor in ra.memory_factors %}
+                <li style="display: flex; gap: 8px; padding: 6px 10px; background: var(--lb-bg); border-left: 2px solid var(--lb-border-hi); font-size: 13px;">
+                    <span class="lb-muted">·</span>
+                    <span class="lb-dim">{{ factor }}</span>
+                </li>
+                {% endfor %}
+            </ul>
+            {% endif %}
+        </div>
         {% endif %}
     </div>
 </div>

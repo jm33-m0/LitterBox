@@ -128,13 +128,26 @@ function renderFiles() {
         row.querySelector('[data-field="fileHash"]').textContent = file.md5;
         
         const riskEl = row.querySelector('[data-field="fileRisk"]');
+        const memEl = row.querySelector('[data-field="fileMemoryRisk"]');
         const entropyEl = row.querySelector('[data-field="fileEntropy"]');
         
         if (file.risk_assessment) {
-            const { level, factors, score_model } = file.risk_assessment;
+            const { level, factors, score_model, memory_score, memory_level } = file.risk_assessment;
             const conf = riskConfidence(file.risk_assessment);
             riskEl.textContent = `${level} (${conf.toFixed(3)})`;
             riskEl.className = `lb-tag ${(level || 'muted').toLowerCase()}`;
+
+            if (memEl) {
+                if (typeof memory_score === 'number' && memory_score > 0 && score_model !== 'findings/memory') {
+                    memEl.textContent = `Mem: ${memory_score.toFixed(3)}`;
+                    memEl.className = `lb-tag ${(memory_level || 'muted').toLowerCase()}`;
+                    memEl.title = `Memory Forensics (${memory_level || 'Low'}): Moneta / PE-Sieve / Patriot / HSB`;
+                    memEl.classList.remove('hidden');
+                } else {
+                    memEl.textContent = '';
+                    memEl.className = 'hidden';
+                }
+            }
 
             const modelTag = score_model ? `[${score_model}]` : '';
             if (factors && factors.length > 0) {
@@ -145,6 +158,10 @@ function renderFiles() {
         } else {
             riskEl.textContent = 'Unknown';
             riskEl.className = 'lb-tag muted';
+            if (memEl) {
+                memEl.textContent = '';
+                memEl.className = 'hidden';
+            }
             entropyEl.textContent = '';
         }
         
@@ -321,11 +338,23 @@ function renderProcesses() {
         if (pidEl) pidEl.textContent = process.pid;
         
         const riskEl = row.querySelector('[data-field="processRisk"]');
+        const memEl = row.querySelector('[data-field="processMemoryRisk"]');
         if (riskEl && process.risk_assessment) {
-            const { level } = process.risk_assessment;
+            const { level, score_model, memory_score, memory_level } = process.risk_assessment;
             const conf = riskConfidence(process.risk_assessment);
             riskEl.textContent = `${level} (${conf.toFixed(3)})`;
             riskEl.className = `lb-tag ${(level || 'muted').toLowerCase()}`;
+            if (memEl) {
+                if (typeof memory_score === 'number' && memory_score > 0 && score_model !== 'findings/memory') {
+                    memEl.textContent = `Mem: ${memory_score.toFixed(3)}`;
+                    memEl.className = `lb-tag ${(memory_level || 'muted').toLowerCase()}`;
+                    memEl.title = `Memory Forensics (${memory_level || 'Low'})`;
+                    memEl.classList.remove('hidden');
+                } else {
+                    memEl.textContent = '';
+                    memEl.className = 'hidden';
+                }
+            }
         }
         
         const timeEl = row.querySelector('[data-field="processArch"]');

@@ -247,6 +247,55 @@ class TestDynamicManagerChildProcesses(unittest.TestCase):
         self.assertEqual(loaded_images, ['a.dll'])
         self.assertEqual(len(res['findings']['defender_events']), 1)
 
+    def test_dll_uses_console_runner_when_present_and_falls_back_to_rundll32(self):
+        import tempfile
+        import os
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_runner = os.path.join(tmpdir, 'dll_runner.exe')
+            with open(fake_runner, 'wb') as f:
+                f.write(b'MZ')
+
+            cfg = self._base_config(dll_runner_path=fake_runner, execution_window=0)
+            mgr = AnalysisManager(cfg)
+            self.assertEqual(mgr._resolve_dll_runner(), fake_runner)
+
+            # Missing runner falls back cleanly to rundll32.exe
+            cfg_missing = self._base_config(
+                dll_runner_path=os.path.join(tmpdir, 'missing.exe'),
+                execution_window=0,
+            )
+            mgr_missing = AnalysisManager(cfg_missing)
+            with patch('app.analyzers.manager.os.path.isfile', return_value=False):
+                self.assertEqual(mgr_missing._resolve_dll_runner(), 'rundll32.exe')
+
+            # Verify Popen command layout for dll_runner.exe (<runner> <dll> <entry> [args...])
+            table = {
+                300: {'pid': 300, 'ppid': 1, 'name': 'dll_runner.exe', 'create_time': 0.0},
+            }
+            fake_popen = MagicMock()
+            fake_popen.pid = 300
+            fake_popen.communicate.return_value = ('', '')
+            p1, p2, p3 = self._patch_psutil(table)
+            with p1, p2, p3, patch('app.analyzers.manager.subprocess.Popen', return_value=fake_popen) as mock_popen:
+                mgr._create_new_process(r'C:\Uploads\sample.dll', ['Run', 'arg1'])
+                cmd = mock_popen.call_args[0][0]
+                self.assertEqual(cmd, [fake_runner, r'C:\Uploads\sample.dll', 'Run', 'arg1'])
+
+            # Verify fallback command layout for rundll32.exe
+            table2 = {
+                301: {'pid': 301, 'ppid': 1, 'name': 'rundll32.exe', 'create_time': 0.0},
+            }
+            fake_popen2 = MagicMock()
+            fake_popen2.pid = 301
+            p1, p2, p3 = self._patch_psutil(table2)
+            with p1, p2, p3, \
+                    patch('app.analyzers.manager.os.path.isfile', return_value=False), \
+                    patch('app.analyzers.manager.subprocess.Popen', return_value=fake_popen2) as mock_popen2:
+                mgr_missing._create_new_process(r'C:\Uploads\sample.dll', ['Run', 'arg1'])
+                cmd2 = mock_popen2.call_args[0][0]
+                self.assertEqual(cmd2, ['rundll32.exe', r'C:\Uploads\sample.dll,Run', 'arg1'])
+
 
 if __name__ == '__main__':
     unittest.main()

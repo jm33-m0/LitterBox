@@ -597,6 +597,13 @@
             <div class="risk-bar">
               <div class="risk-bar-fill {{ risk_class }}" style="width: {{ (risk_score|round|int if risk_score is not none else 0) }}%;"></div>
             </div>
+            {% if memory_score is defined and memory_score > 0 and model_label != 'findings/memory' %}
+              {% set mem_class = (memory_level or 'low') | lower %}
+              <div class="risk-row" style="margin-top: 10px; margin-bottom: 4px; padding-top: 8px; border-top: 1px solid var(--border-soft);">
+                <span class="hero-eyebrow" style="margin: 0;">Memory Forensics</span>
+                <span class="pill {{ mem_class }}">{{ "%.3f"|format(memory_score) }} · {{ memory_level or 'Low' }}</span>
+              </div>
+            {% endif %}
           {% endif %}
         </div>
       </div>
@@ -730,6 +737,28 @@
           <li>{{ factor }}</li>
         {% endfor %}
       </ul>
+    </section>
+    {% endif %}
+
+    <!-- Memory Forensics Assessment (separated track) -->
+    {% if not is_driver_report and memory_score is defined and memory_score > 0 and risk_score_model != 'findings/memory' %}
+    {% set mem_class = (memory_level or 'low') | lower %}
+    <section class="card">
+      <h2 class="section-title">
+        Memory Forensics (Moneta / PE-Sieve / Patriot / HSB)
+        <span class="pill {{ mem_class }}">{{ "%.3f"|format(memory_score) }} · {{ memory_level or 'Low' }}</span>
+      </h2>
+      <p class="section-sub">Deep memory-scanner findings scored independently from real-world EDR/AV/telemetry detection.</p>
+      <div class="risk-bar" style="margin-bottom: 14px;">
+        <div class="risk-bar-fill {{ mem_class }}" style="width: {{ (memory_score * 100.0)|round|int }}%;"></div>
+      </div>
+      {% if memory_factors %}
+      <ul class="factor-list">
+        {% for factor in memory_factors %}
+          <li>{{ factor }}</li>
+        {% endfor %}
+      </ul>
+      {% endif %}
     </section>
     {% endif %}
 

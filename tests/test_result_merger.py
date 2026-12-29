@@ -145,7 +145,7 @@ class TestResultMergerAndConsumers(unittest.TestCase):
 
         score, factors = calculate_risk(analysis_type='file', dynamic_results=dynamic_results)
         self.assertGreater(score, 0)
-        self.assertTrue(any('Dynamic:' in f for f in factors))
+        self.assertTrue(any('Memory:' in f for f in factors))
 
     def test_blender_parses_pe_sieve_per_process_child_iocs(self):
         merged = merge_tool_results('pe_sieve', [

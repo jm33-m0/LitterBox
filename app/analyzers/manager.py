@@ -1,6 +1,7 @@
 # app/analyzers/manager.py
 
 import logging
+import os
 import subprocess
 import time
 import psutil
@@ -664,12 +665,12 @@ class AnalysisManager:
 
         self.logger.debug("Initializing RedEdr analyzer")
         try:
-            # For DLL targets we spawn `rundll32.exe <dll>,<entry>` — the
-            # actual running process is rundll32, not the DLL. RedEdr's
-            # --trace filter takes a process name, so point it at
-            # rundll32.exe to capture ETW from the DLL's host process.
+            # For DLL targets we launch via our dialog-free console DLL runner
+            # (`Utils/dll_runner/dll_runner.exe`, falling back to `rundll32.exe`
+            # if absent). RedEdr's --trace filter takes a process name, so trace
+            # the host executable running the DLL.
             if target.lower().endswith('.dll'):
-                target_name = 'rundll32.exe'
+                target_name = os.path.basename(self._resolve_dll_runner().replace('\\', '/'))
             else:
                 target_name = target.split('\\')[-1]
             rededr = RedEdrAnalyzer(self.config)
@@ -833,6 +834,37 @@ class AnalysisManager:
             self.logger.error(f"Invalid or non-existent PID {target}: {e}")
             raise Exception(f"Invalid or non-existent PID: {e}")
 
+    def _resolve_dll_runner(self) -> str:
+        """Return the configured console DLL runner path when present on disk,
+        falling back to rundll32.exe otherwise."""
+        proc_cfg = self.config.get('analysis', {}).get('process', {})
+        configured = str(proc_cfg.get('dll_runner_path') or '').strip()
+        repo_root = os.path.dirname(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        )
+        raw_candidates = []
+        if configured:
+            raw_candidates.append(configured)
+        raw_candidates.append(os.path.join('Utils', 'dll_runner', 'dll_runner.exe'))
+
+        candidates = []
+        for path in raw_candidates:
+            if not path:
+                continue
+            candidates.append(path)
+            norm = os.path.normpath(path.replace('\\', os.sep))
+            if not os.path.isabs(norm) and not (len(norm) >= 2 and norm[1] == ':'):
+                candidates.append(os.path.join(repo_root, norm))
+
+        for path in candidates:
+            if path and os.path.isfile(path):
+                return path
+        self.logger.warning(
+            "dll_runner.exe not found (%s); falling back to rundll32.exe",
+            configured or 'Utils/dll_runner/dll_runner.exe',
+        )
+        return 'rundll32.exe'
+
     def _create_new_process(
         self,
         target: str,
@@ -841,22 +873,25 @@ class AnalysisManager:
         rededr=None,
     ) -> Tuple[subprocess.Popen, int, ProcessTreeTracker]:
         """Create and validate new process. DLL targets are wrapped with
-        rundll32.exe — Windows can't directly Popen a .dll, and the
-        operator's first cmd_arg is treated as the exported entry point
-        (mandatory for DLLs)."""
+        `Utils/dll_runner/dll_runner.exe` (dialog-free console host, falling
+        back to `rundll32.exe` if absent); the operator's first cmd_arg is
+        treated as the exported entry point (mandatory for DLLs)."""
         if target.lower().endswith('.dll'):
             if not cmd_args:
                 raise Exception(
                     "DLL execution requires an entry point as the first "
-                    "command-line argument (rundll32 syntax: <ExportName> "
+                    "command-line argument (syntax: <ExportName|#Ordinal> "
                     "[args...])"
                 )
             entry, *extra = cmd_args
-            # rundll32.exe expects: <dll>,<entry> [args...]
-            # The dll path and entry name are joined with a comma into a
-            # single argv slot so rundll32 parses them as one target spec.
-            command = ['rundll32.exe', f'{target},{entry}', *extra]
-            self.logger.debug(f"DLL target — wrapping with rundll32: {command}")
+            runner = self._resolve_dll_runner()
+            if os.path.basename(runner.replace('\\', '/')).lower() == 'rundll32.exe':
+                # rundll32.exe expects: <dll>,<entry> [args...]
+                command = [runner, f'{target},{entry}', *extra]
+            else:
+                # dll_runner.exe expects: <dll> <entry> [args...]
+                command = [runner, target, entry, *extra]
+            self.logger.debug(f"DLL target — wrapping with {runner}: {command}")
         else:
             command = [target]
             if cmd_args:
