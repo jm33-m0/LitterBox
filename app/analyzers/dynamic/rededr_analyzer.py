@@ -2,6 +2,7 @@ import subprocess
 import json
 import os
 import threading
+import time
 import logging
 import traceback
 import urllib.request
@@ -62,6 +63,17 @@ _FATAL_STARTUP_MARKERS = (
     'Kernel driver could not be loaded',
     'Could not communicate with kernel driver',
 )
+
+
+# Markers written to C:\RedEdr\pplservice.log around ETW-TI trace session init.
+# RedEdr.exe logs "RedEdr: All started, ready" as soon as the PPL control pipe
+# connects, before RedEdrPplService finishes StartTraceW and begins reading
+# ETW-TI events (~4-15s on a fresh service start).
+_PPL_LOG_PREPARING_MARKER = 'Preparing to read from ETW-TI'
+_PPL_LOG_READING_MARKER = 'Start reading from ETW-TI'
+_PPL_LOG_TERMINATED_MARKER = 'RedEdr PPL Service terminated'
+_PPL_SERVICE_NAME = 'RedEdrPplService'
+_PPL_READY_MAX_WAIT_SECONDS = 30.0
 
 
 def _etwti_action(event_name):
@@ -349,6 +361,8 @@ class RedEdrAnalyzer(DynamicAnalyzer):
         self._stop_reading = threading.Event()
         self._ready_event = threading.Event()
         self._driver_unloaded = False
+        self._ppl_recycled = False
+        self._etwti_enabled = False
         self._startup_error = None
 
     def _reader_thread(self):
@@ -400,7 +414,64 @@ class RedEdrAnalyzer(DynamicAnalyzer):
         normal startup is bounded by ETW provider attachment and any failure
         surfaces as a quick exit, which trips the EOF path in the reader
         thread."""
-        return self._ready_event.wait(timeout=timeout)
+        started_at = time.monotonic()
+        ready = self._ready_event.wait(timeout=timeout)
+        if not ready or not self.is_ready() or not self._etwti_enabled:
+            return ready
+        remaining = None
+        if timeout is not None:
+            remaining = max(0.0, timeout - (time.monotonic() - started_at))
+        self._wait_for_etwti_ready(timeout=remaining)
+        return True
+
+    def _ppl_log_path(self):
+        if not self.tool_path:
+            return None
+        return os.path.join(os.path.dirname(self.tool_path), 'pplservice.log')
+
+    @staticmethod
+    def _ppl_etwti_is_reading(log_path):
+        """Inspect the tail of pplservice.log to check whether the latest
+        RedEdrPplService startup has finished StartTraceW and entered its
+        ETW-TI read loop. Returns True when already reading (or when the log
+        has no startup markers), False while still between 'Preparing' and
+        'Start reading'."""
+        try:
+            with open(log_path, 'rb') as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                fh.seek(max(0, size - 16384))
+                tail = fh.read().decode('utf-8', errors='replace')
+        except OSError:
+            return True
+        prep_pos = tail.rfind(_PPL_LOG_PREPARING_MARKER)
+        if prep_pos < 0:
+            return True
+        start_pos = tail.rfind(_PPL_LOG_READING_MARKER)
+        term_pos = tail.rfind(_PPL_LOG_TERMINATED_MARKER)
+        return start_pos > prep_pos and start_pos > term_pos
+
+    def _wait_for_etwti_ready(self, timeout=None):
+        """Wait until RedEdrPplService finishes opening its ETW-TI session
+        after a fresh service start so early payload events are not missed."""
+        log_path = self._ppl_log_path()
+        if not log_path or not os.path.isfile(log_path):
+            return
+        max_wait = _PPL_READY_MAX_WAIT_SECONDS
+        if timeout is not None:
+            max_wait = min(max_wait, max(0.0, float(timeout)))
+        deadline = time.monotonic() + max_wait
+        while not self._ppl_etwti_is_reading(log_path):
+            if self.tool_process is not None and self.tool_process.poll() is not None:
+                return
+            if time.monotonic() >= deadline:
+                self.logger.warning(
+                    "RedEdr ETW-TI PPL service did not log '%s' within %.1fs; proceeding",
+                    _PPL_LOG_READING_MARKER,
+                    max_wait,
+                )
+                return
+            time.sleep(0.25)
 
     def is_ready(self):
         """True only if the readiness marker was actually seen on stdout and
@@ -426,12 +497,15 @@ class RedEdrAnalyzer(DynamicAnalyzer):
             self.target_name = target_name
             self._traced_names = [target_name] if target_name else []
             self._added_extra_targets = False
+            self._driver_unloaded = False
+            self._ppl_recycled = False
             tool_config = self.config['analysis']['dynamic']['rededr']
             self.tool_path = tool_config['tool_path']
             command = tool_config['command'].format(
                 tool_path=tool_config['tool_path'],
                 process_name=target_name
             )
+            self._etwti_enabled = '--etwti' in command.split()
             
             self.tool_process = subprocess.Popen(
                 command,
@@ -1203,6 +1277,7 @@ class RedEdrAnalyzer(DynamicAnalyzer):
                     pass
 
         self._unload_kernel_driver()
+        self._recycle_ppl_service()
 
     def _unload_kernel_driver(self):
         """Stop and delete the RedEdr kernel-driver service.
@@ -1226,3 +1301,49 @@ class RedEdrAnalyzer(DynamicAnalyzer):
             self.logger.debug("RedEdr kernel driver unloaded")
         except Exception as e:
             self.logger.warning(f"RedEdr cleanup: kernel driver unload failed: {e}")
+
+    def _recycle_ppl_service(self):
+        """Restart RedEdrPplService between analyses to clear its PID cache.
+
+        RedEdrPplService caches PID -> Process in an unordered_map whose
+        cleanup thread is never started and which is only cleared on service
+        shutdown. Across repeated runs, Windows recycles PIDs that are already
+        cached with observe=0, causing ETW-TI to silently drop 100% of events
+        for the new payload. Stopping via `--pplstop` clears the cache cleanly;
+        starting the service back up immediately pre-warms its ETW-TI session
+        between runs so the next analysis pays no extra startup delay.
+        """
+        if self._ppl_recycled or not self._etwti_enabled or not self.tool_path:
+            return
+        self._ppl_recycled = True
+        try:
+            subprocess.run(
+                [self.tool_path, '--pplstop'],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+            )
+        except Exception as e:
+            self.logger.warning(f"RedEdr cleanup: PPL service stop failed: {e}")
+            return
+
+        # RedEdrPplService can stay in STOP_PENDING briefly after --pplstop
+        # returns; retry `sc start` a few times so the fresh instance pre-warms
+        # before the next analysis begins.
+        for attempt in range(6):
+            try:
+                res = subprocess.run(
+                    ['sc', 'start', _PPL_SERVICE_NAME],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=15,
+                )
+                if res.returncode == 0:
+                    self.logger.debug("RedEdr PPL service recycled and pre-warmed")
+                    return
+            except Exception as e:
+                self.logger.warning(f"RedEdr cleanup: PPL service start failed: {e}")
+                return
+            if attempt < 5:
+                time.sleep(0.5)
+        self.logger.warning("RedEdr cleanup: PPL service did not pre-warm after --pplstop")
