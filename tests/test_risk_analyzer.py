@@ -689,6 +689,77 @@ class TestNoisyORDetectionScoring(unittest.TestCase):
             self.assertEqual(loaded['risk_assessment']['confidence'], 0.722)
             self.assertEqual(loaded['risk_assessment']['memory_score'], 0.640)
 
+    def test_rededr_filters_ambient_pids_and_nt_windows_temp_paths(self):
+        dyn = {
+            'analysis_metadata': {
+                'root_pid': 6828,
+                'scanned_pids': [{'pid': 6828, 'is_root': True}],
+            },
+            'rededr': {
+                'findings': {
+                    'process_info': {'pid': 6828, 'image_path': 'C:\\LitterBox\\Uploads\\sample.exe'},
+                    'audit_api_calls': [
+                        # Ambient PID 3544 (must be ignored)
+                        {'event_id': 6, 'caller_pid': 3544, 'target_pid': 6828, 'desired_access': 0x1FFFFF},
+                        {'event_id': 5, 'caller_pid': 3544, 'target_pid': 1208, 'desired_access': 0x1F0FFF},
+                        # Payload PID 6828 query-only OpenProcess -> low
+                        {'event_id': 5, 'caller_pid': 6828, 'target_pid': 3536, 'desired_access': 0x410},
+                    ],
+                    'file_operations': [
+                        {'pid': 6828, 'operation': 'CreateNewFileInfo', 'path': '\\Device\\HarddiskVolume3\\Windows\\Temp\\rt-probe.txt'},
+                        {'pid': 3544, 'operation': 'CreateNewFileInfo', 'path': 'C:\\Users\\Public\\ambient.txt'},
+                    ],
+                },
+            },
+            'moneta': {
+                'findings': {
+                    'memory_regions': [
+                        {'base': '0x240012e0000', 'description': 'Abnormal private executable memory'},
+                    ],
+                },
+            },
+            'pe_sieve': {
+                'findings': {
+                    'implanted_shc': 2,
+                    'raw_output': (
+                        '[*] Dumped module to: C:\\LitterBox\\Scanners\\PE-Sieve\\analysis\\process_6828\\240012e0000.shc as VIRTUAL\n'
+                        '[*] Dumped module to: C:\\LitterBox\\Scanners\\PE-Sieve\\analysis\\process_6828\\24003772000.shc as VIRTUAL\n'
+                    ),
+                },
+            },
+        }
+        res = assess_detection(analysis_type='file', dynamic_results=dyn)
+        # Ambient OpenThread/OpenProcess and NT \Windows\Temp writes excluded -> drops to findings/memory
+        self.assertEqual(res['score_model'], SCORE_MODEL_FINDINGS_MEMORY)
+        self.assertAlmostEqual(res['detection_score'], 0.050, places=3)
+        self.assertAlmostEqual(res['memory_score'], 0.640, places=3)
+        self.assertAlmostEqual(res['confidence'], 0.640, places=3)
+
+        # Ambient process_info.pid must not poison authoritative analysis_metadata PIDs,
+        # and user subdirectories named '\windows\' must NOT be treated as system paths.
+        dyn_edge = {
+            'analysis_metadata': {
+                'root_pid': 6828,
+                'scanned_pids': [{'pid': 6828, 'is_root': True}],
+            },
+            'rededr': {
+                'findings': {
+                    # First ETW event belonged to ambient PID 3544
+                    'process_info': {'pid': 3544, 'image_path': 'C:\\LitterBox\\Uploads\\sample.exe'},
+                    'audit_api_calls': [
+                        {'event_id': 5, 'caller_pid': 3544, 'target_pid': 6828, 'desired_access': 0x1F0FFF},
+                    ],
+                    'file_operations': [
+                        {'pid': 6828, 'operation': 'WriteFile', 'path': 'C:\\Users\\alice\\windows\\drop.dll'},
+                    ],
+                },
+            },
+        }
+        res_edge = assess_detection(analysis_type='file', dynamic_results=dyn_edge)
+        # Ambient PID 3544 OpenProcess excluded; payload write to user subdir scored (medium = 0.200)
+        self.assertEqual(res_edge['score_model'], SCORE_MODEL_FINDINGS_DETECTION)
+        self.assertAlmostEqual(res_edge['detection_score'], 0.200, places=3)
+
 
 if __name__ == '__main__':
     unittest.main()

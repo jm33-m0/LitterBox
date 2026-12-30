@@ -903,7 +903,8 @@ def _extract_dynamic_findings(dynamic_results, file_info=None):
     # RedEdr (Defender verdicts + ETW-TI + audit API + process/network/file/image)
     rededr = dynamic_results.get('rededr')
     if isinstance(rededr, dict):
-        det.extend(_extract_rededr_findings(rededr, file_info))
+        payload_pids = _collect_payload_pids(dynamic_results, rededr)
+        det.extend(_extract_rededr_findings(rededr, file_info, payload_pids=payload_pids))
 
     # Deep memory scanners (independent Memory Forensics track)
     hsb = dynamic_results.get('hsb')
@@ -1190,15 +1191,63 @@ def _extract_pe_sieve_findings(block):
     return out
 
 
+_SYSTEM_ROOT_RE = re.compile(
+    r'^(?:[a-z]:|\\device\\harddiskvolume\d+|\\\?\?\\[a-z]:)?\\(?:windows|systemroot)\\'
+)
+
+
 def _is_system_windows_path(path):
     if not path:
         return False
     lower = str(path).strip().replace('/', '\\').lower()
     if any(marker in lower for marker in _SYSTEM_DIR_MARKERS):
         return True
-    if lower.startswith('c:\\windows\\') or lower.startswith('\\windows\\') or lower.startswith('\\systemroot\\'):
+    if _SYSTEM_ROOT_RE.match(lower):
         return True
     return False
+
+
+def _collect_payload_pids(dynamic_results, rededr_block=None):
+    """Collect the payload root PID and any descendant PIDs tracked by
+    LitterBox so ambient system-process RedEdr events are excluded."""
+    pids = set()
+    if isinstance(dynamic_results, dict):
+        meta = dynamic_results.get('analysis_metadata')
+        if isinstance(meta, dict):
+            root_pid = _as_int(meta.get('root_pid'))
+            if root_pid:
+                pids.add(root_pid)
+            for key in ('scanned_pids', 'process_tree'):
+                for entry in meta.get(key) or []:
+                    if isinstance(entry, dict):
+                        pid = _as_int(entry.get('pid'))
+                        if pid:
+                            pids.add(pid)
+    if isinstance(rededr_block, dict):
+        findings_obj = rededr_block.get('findings')
+        if isinstance(findings_obj, dict):
+            # Only fall back to RedEdr's process_info.pid when analysis_metadata
+            # had no authoritative PIDs (process_info.pid comes from the first
+            # ETW event and can occasionally belong to an ambient/scanner PID).
+            if not pids:
+                pinfo = findings_obj.get('process_info')
+                if isinstance(pinfo, dict):
+                    pid = _as_int(pinfo.get('pid'))
+                    if pid:
+                        pids.add(pid)
+            if pids:
+                changed = True
+                while changed:
+                    changed = False
+                    for ev in findings_obj.get('child_processes') or []:
+                        if not isinstance(ev, dict):
+                            continue
+                        cpid = _as_int(ev.get('pid'))
+                        cppid = _as_int(ev.get('ppid') or ev.get('parent_pid'))
+                        if cpid and cppid in pids and cpid not in pids:
+                            pids.add(cpid)
+                            changed = True
+    return pids
 
 
 def _etwti_operation(event_name):
@@ -1234,7 +1283,7 @@ def _as_int(value):
         return 0
 
 
-def _extract_rededr_findings(block, file_info=None):
+def _extract_rededr_findings(block, file_info=None, payload_pids=None):
     findings_obj = block.get('findings')
     if not isinstance(findings_obj, dict):
         return []
@@ -1242,6 +1291,9 @@ def _extract_rededr_findings(block, file_info=None):
 
     proc_info = findings_obj.get('process_info') or {}
     root_pid = _as_int(proc_info.get('pid'))
+    pids = set(payload_pids or ())
+    if not pids and root_pid:
+        pids.add(root_pid)
     payload_image = str(proc_info.get('image_path') or '').strip().lower()
     orig_name = (
         str((file_info or {}).get('original_name') or '').strip().lower()
@@ -1270,8 +1322,10 @@ def _extract_rededr_findings(block, file_info=None):
         if not isinstance(ev, dict):
             continue
         op = _etwti_operation(ev.get('action') or ev.get('event'))
-        actor = _as_int(ev.get('calling_pid'))
+        actor = _as_int(ev.get('calling_pid') or ev.get('pid'))
         target = _as_int(ev.get('target_pid'))
+        if pids and actor != 0 and actor not in pids:
+            continue
         cross = target != 0 and actor != 0 and target != actor
         if op == 'write':
             sev, rule, ind = (
@@ -1330,9 +1384,11 @@ def _extract_rededr_findings(block, file_info=None):
         if not isinstance(ev, dict):
             continue
         event_id = _as_int(ev.get('event_id'))
-        caller = _as_int(ev.get('caller_pid'))
+        caller = _as_int(ev.get('caller_pid') or ev.get('pid'))
         target = _as_int(ev.get('target_pid'))
         access = _as_int(ev.get('desired_access'))
+        if pids and caller != 0 and caller not in pids:
+            continue
         remote = target != 0 and caller != 0 and target != caller
         if event_id == 3 and 'symlink' not in seen_audit:
             seen_audit.add('symlink')
@@ -1398,7 +1454,10 @@ def _extract_rededr_findings(block, file_info=None):
         if not isinstance(ev, dict):
             continue
         pid = _as_int(ev.get('pid'))
+        ppid = _as_int(ev.get('ppid') or ev.get('parent_pid'))
         if pid and root_pid and pid == root_pid:
+            continue
+        if pids and ppid != 0 and ppid not in pids:
             continue
         image = str(ev.get('image_name') or '').strip()
         if orig_name and image.lower().endswith(orig_name):
@@ -1422,6 +1481,9 @@ def _extract_rededr_findings(block, file_info=None):
     for ev in findings_obj.get('network_activity') or []:
         if not isinstance(ev, dict):
             continue
+        ev_pid = _as_int(ev.get('pid') or ev.get('process_id'))
+        if pids and ev_pid != 0 and ev_pid not in pids:
+            continue
         proto = str(ev.get('proto') or 'flow').lower()
         remote = f"{ev.get('remote_addr') or '?'}:{ev.get('remote_port') or 0}"
         local = f"{ev.get('local_addr') or '?'}:{ev.get('local_port') or 0}"
@@ -1444,6 +1506,9 @@ def _extract_rededr_findings(block, file_info=None):
     seen_files = set()
     for ev in findings_obj.get('file_operations') or []:
         if not isinstance(ev, dict):
+            continue
+        ev_pid = _as_int(ev.get('pid') or ev.get('process_id'))
+        if pids and ev_pid != 0 and ev_pid not in pids:
             continue
         path = str(ev.get('path') or '').strip()
         if not path or _is_system_windows_path(path):
@@ -1476,6 +1541,9 @@ def _extract_rededr_findings(block, file_info=None):
     seen_imgs = set()
     for ev in findings_obj.get('image_loads') or []:
         if not isinstance(ev, dict):
+            continue
+        ev_pid = _as_int(ev.get('pid') or ev.get('process_id'))
+        if pids and ev_pid != 0 and ev_pid not in pids:
             continue
         img = str(ev.get('image_name') or '').strip()
         if not img or _is_system_windows_path(img):
