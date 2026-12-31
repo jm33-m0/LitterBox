@@ -210,6 +210,32 @@ def api_risk_assessment(target):
     })
 
 
+@api_bp.route('/api/rules', methods=['GET'])
+@error_handler
+def api_detection_rules():
+    """Return the active YAML telemetry rules and scoring profile.
+
+    emp3r0r fetches this endpoint so its loop rules and Noisy-OR scoring stay
+    synchronized with LitterBox's active Config/telemetry_rules.yaml.
+    """
+    from app.utils.rules_loader import get_rules
+
+    ruleset = get_rules()
+    if request.args.get('format', '').lower() == 'json':
+        return jsonify({
+            'version': ruleset.version,
+            'sha256': ruleset.sha256,
+            'source': ruleset.source,
+            'scoring': ruleset.parsed_dict.get('scoring', {}),
+            'rules': ruleset.rules,
+            'correlations': ruleset.correlations,
+        })
+    resp = Response(ruleset.raw_yaml, mimetype='text/yaml; charset=utf-8')
+    resp.headers['X-Rules-SHA256'] = ruleset.sha256
+    resp.headers['X-Rules-Source'] = os.path.basename(ruleset.source)
+    return resp
+
+
 @api_bp.route('/api/report/<target>', methods=['GET'])
 @error_handler
 def generate_report(target):

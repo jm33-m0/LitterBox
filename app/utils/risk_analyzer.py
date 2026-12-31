@@ -26,6 +26,8 @@ import math
 import os
 import re
 
+from app.utils.rules_loader import get_rules
+
 
 # ---------------------------------------------------------------------------
 # Noisy-OR model constants
@@ -205,13 +207,7 @@ def get_confidence_level(confidence):
         val = float(confidence or 0.0)
     except (TypeError, ValueError):
         val = 0.0
-    if val >= 0.90:
-        return 'Critical'
-    if val >= 0.70:
-        return 'High'
-    if val >= 0.40:
-        return 'Medium'
-    return 'Low'
+    return get_rules().scoring.confidence_level(val)
 
 
 def get_risk_level(risk_score):
@@ -502,51 +498,49 @@ def _normalize_bucket_name(name):
 
 
 def _severity_band(max_weight):
-    for threshold, anchor, ceiling in SEVERITY_BANDS:
-        if threshold > 0 and max_weight >= threshold:
-            return anchor, ceiling
-        if threshold == 0 and max_weight > 0:
-            return anchor, ceiling
-    return 0.0, 0.0
+    return get_rules().scoring.band_for_max_weight(max_weight)
 
 
 def _bucket_confidence(raw_weight, max_weight):
-    anchor, ceiling = _severity_band(max_weight)
+    scoring = get_rules().scoring
+    anchor, ceiling = scoring.band_for_max_weight(max_weight)
     if anchor <= 0:
         return 0.0
     extra = raw_weight - max_weight
     if extra <= 0:
         return anchor
+    scale = scoring.extra_weight_scale or FINDINGS_EXTRA_WEIGHT_SCALE
     return anchor + (ceiling - anchor) * (
-        1.0 - math.exp(-extra / FINDINGS_EXTRA_WEIGHT_SCALE)
+        1.0 - math.exp(-extra / scale)
     )
 
 
 def _weight_to_severity(weight):
-    if weight >= 10.0:
-        return 'critical'
-    if weight >= 4.0:
-        return 'high'
-    if weight >= 1.5:
-        return 'medium'
+    scoring = get_rules().scoring
+    for sev in ('critical', 'high', 'medium'):
+        w = scoring.severity_weight(sev)
+        if w > 0 and weight >= w:
+            return sev
     if weight > 0:
         return 'low'
     return 'info'
 
 
 def _buckets_have_actionable(buckets):
-    return any(b.get('max_severity') in _ACTIONABLE_SEVERITIES for b in (buckets or []))
+    actionable = get_rules().scoring.actionable_severities
+    return any(b.get('max_severity') in actionable for b in (buckets or []))
 
 
 def _score_findings(findings, dedup_regions=False):
     """Deduplicate findings, compute per-bucket confidence, and combine via Noisy-OR."""
+    scoring = get_rules().scoring
     dedup = {}
     for idx, f in enumerate(findings):
         rule = str(f.get('rule') or '').strip().lower()
         if rule == 'elastic/process-termination-followed-by-deletion':
             continue
         severity = _normalize_severity(f.get('severity'))
-        weight = SEVERITY_WEIGHTS.get(severity, 0.0)
+        weight = scoring.severity_weight(severity)
         if weight <= 0:
             continue
 
@@ -1283,10 +1277,18 @@ def _as_int(value):
         return 0
 
 
+def _resolve_rule_indicator(tmpl, **kwargs):
+    out = str(tmpl or '')
+    for k, v in kwargs.items():
+        out = out.replace('{' + k + '}', str(v or ''))
+    return out
+
+
 def _extract_rededr_findings(block, file_info=None, payload_pids=None):
     findings_obj = block.get('findings')
     if not isinstance(findings_obj, dict):
         return []
+    rules = get_rules()
     out = []
 
     proc_info = findings_obj.get('process_info') or {}
@@ -1306,14 +1308,16 @@ def _extract_rededr_findings(block, file_info=None, payload_pids=None):
         if isinstance(e, dict) and e.get('category') == 'threat'
     ]
     if threat_hits:
-        out.append({
-            'stage': 'dynamic',
-            'tool': 'defender',
-            'rule': 'defender/verdict',
-            'severity': 'critical',
-            'indicator': 'Defender threat verdict',
-            'label': f'Microsoft Defender threat verdict ({len(threat_hits)})',
-        })
+        matched = rules.match_category('defender', {'defender_verdict': True, 'event': 'Defender threat verdict'})
+        if matched:
+            out.append({
+                'stage': 'dynamic',
+                'tool': 'defender',
+                'rule': matched['id'],
+                'severity': matched['severity'],
+                'indicator': 'Defender threat verdict',
+                'label': f'Microsoft Defender threat verdict ({len(threat_hits)})',
+            })
 
     # 2. ETW-TI memory operations (grouped by caller, target, operation).
     seen_mem = set()
@@ -1322,63 +1326,42 @@ def _extract_rededr_findings(block, file_info=None, payload_pids=None):
         if not isinstance(ev, dict):
             continue
         op = _etwti_operation(ev.get('action') or ev.get('event'))
+        if not op:
+            continue
         actor = _as_int(ev.get('calling_pid') or ev.get('pid'))
         target = _as_int(ev.get('target_pid'))
         if pids and actor != 0 and actor not in pids:
             continue
-        cross = target != 0 and actor != 0 and target != actor
-        if op == 'write':
-            sev, rule, ind = (
-                ('high', 'telemetry/cross-process-write', 'WriteProcessMemory')
-                if cross
-                else ('low', 'telemetry/self-write', 'NtWriteVirtualMemory')
-            )
-        elif op == 'protect':
-            sev, rule, ind = (
-                ('high', 'telemetry/cross-process-protect', 'VirtualProtectEx')
-                if cross
-                else ('low', 'telemetry/self-protect', 'VirtualProtect')
-            )
-        elif op == 'suspend':
-            sev, rule, ind = (
-                ('high', 'telemetry/cross-process-suspend', 'SuspendThread')
-                if cross
-                else ('low', 'telemetry/self-suspend', 'SuspendThread')
-            )
-        elif op == 'allocate':
-            sev, rule, ind = (
-                ('medium', 'telemetry/cross-process-alloc', 'VirtualAllocEx')
-                if cross
-                else ('low', 'telemetry/self-alloc', 'VirtualAlloc')
-            )
-        elif op == 'read':
-            sev, rule, ind = ('low', 'telemetry/readvm', 'ReadProcessMemory')
-        elif op == 'map':
-            sev, rule, ind = (
-                ('medium', 'telemetry/cross-process-map', 'MapViewOfFile')
-                if cross
-                else ('low', 'telemetry/map-view', 'MapViewOfFile')
-            )
-        else:
+        matched = rules.match_category('memory', {
+            'operation': op,
+            'actor_pid': actor,
+            'target_pid': target,
+            'target_image': ev.get('target_image') or ev.get('target_process') or '',
+            'protection': ev.get('protection') or ev.get('new_protection') or ev.get('allocation_protect') or '',
+            'stack': ev.get('stack') or '',
+        })
+        if not matched:
             continue
-
-        dedupe = (rule, ind, target)
+        rule_id = matched['id']
+        ind = matched['indicator'] or op
+        dedupe = (rule_id, ind, target)
         if dedupe in seen_mem:
             continue
         seen_mem.add(dedupe)
         out.append({
             'stage': 'dynamic',
             'tool': 'telemetry',
-            'rule': rule,
-            'severity': sev,
+            'rule': rule_id,
+            'severity': matched['severity'],
             'indicator': f'{ind}:{target}' if target else ind,
             'label': ind,
         })
         mem_count += 1
-        if mem_count >= 8:
+        limit = matched['limit'] or 8
+        if mem_count >= limit:
             break
 
-    # 3. Audit API calls (matching telemetry/db_collect.go).
+    # 3. Audit API calls (matching telemetry/db_collect.go via shared YAML rules).
     seen_audit = set()
     for ev in findings_obj.get('audit_api_calls') or []:
         if not isinstance(ev, dict):
@@ -1390,63 +1373,31 @@ def _extract_rededr_findings(block, file_info=None, payload_pids=None):
         if pids and caller != 0 and caller not in pids:
             continue
         remote = target != 0 and caller != 0 and target != caller
-        if event_id == 3 and 'symlink' not in seen_audit:
-            seen_audit.add('symlink')
-            out.append({
-                'stage': 'dynamic',
-                'tool': 'telemetry',
-                'rule': 'telemetry/symlink',
-                'severity': 'medium',
-                'indicator': 'CreateSymbolicLink',
-                'label': 'CreateSymbolicLink',
-            })
-        elif event_id == 4 and 'setcontext' not in seen_audit:
-            seen_audit.add('setcontext')
-            out.append({
-                'stage': 'dynamic',
-                'tool': 'telemetry',
-                'rule': 'telemetry/thread-context',
-                'severity': 'high' if (remote or target == 0) else 'medium',
-                'indicator': 'SetContextThread',
-                'label': 'SetContextThread',
-            })
-        elif event_id == 6 and 'openthread' not in seen_audit:
-            seen_audit.add('openthread')
-            out.append({
-                'stage': 'dynamic',
-                'tool': 'telemetry',
-                'rule': 'telemetry/thread-access',
-                'severity': 'medium' if remote else 'low',
-                'indicator': 'OpenThread',
-                'label': 'OpenThread',
-            })
-        elif event_id == 5 and 'openprocess' not in seen_audit:
-            # PROCESS_VM_WRITE (0x20) | PROCESS_VM_OPERATION (0x08) |
-            # PROCESS_CREATE_THREAD (0x02) | PROCESS_ALL_ACCESS (0x1F0FFF).
-            risky = access != 0 and (
-                (access & 0x1F0FFF) == 0x1F0FFF
-                or (access & 0x002A) != 0
-            )
-            if remote and risky:
-                seen_audit.add('openprocess')
-                out.append({
-                    'stage': 'dynamic',
-                    'tool': 'telemetry',
-                    'rule': 'telemetry/process-access',
-                    'severity': 'high',
-                    'indicator': 'OpenProcess',
-                    'label': 'OpenProcess',
-                })
-            elif remote:
-                seen_audit.add('openprocess')
-                out.append({
-                    'stage': 'dynamic',
-                    'tool': 'telemetry',
-                    'rule': 'telemetry/process-query',
-                    'severity': 'low',
-                    'indicator': 'OpenProcess',
-                    'label': 'OpenProcess',
-                })
+        if event_id == 5 and not remote:
+            continue
+        matched = rules.match_category('audit', {
+            'event': ev.get('event') or '',
+            'event_id': event_id,
+            'actor_pid': caller,
+            'target_pid': target,
+            'target_image': ev.get('target_image') or ev.get('target_process') or '',
+            'access': access,
+        })
+        if not matched:
+            continue
+        audit_key = (matched['id'], matched['severity'], event_id, remote)
+        if audit_key in seen_audit:
+            continue
+        seen_audit.add(audit_key)
+        ind = matched['indicator'] or 'AuditAPI'
+        out.append({
+            'stage': 'dynamic',
+            'tool': 'telemetry',
+            'rule': matched['id'],
+            'severity': matched['severity'],
+            'indicator': ind,
+            'label': ind,
+        })
 
     # 4. Child processes.
     seen_proc = set()
@@ -1466,17 +1417,24 @@ def _extract_rededr_findings(block, file_info=None, payload_pids=None):
         if key in seen_proc:
             continue
         seen_proc.add(key)
+        matched = rules.match_category('process', {
+            'operation': 'create',
+            'image': image,
+        })
+        if not matched:
+            continue
         child_base = os.path.basename(image.replace('\\', '/')) or 'child'
+        ind = matched['indicator'] or 'CreateProcessW'
         out.append({
             'stage': 'dynamic',
             'tool': 'telemetry',
-            'rule': 'telemetry/child-process',
-            'severity': 'medium',
-            'indicator': f'CreateProcessW:{child_base.lower()}',
-            'label': f'CreateProcessW ({child_base})',
+            'rule': matched['id'],
+            'severity': matched['severity'],
+            'indicator': f'{ind}:{child_base.lower()}',
+            'label': f'{ind} ({child_base})',
         })
 
-    # 5. Outbound network flows (up to 5).
+    # 5. Outbound network flows (up to rule limit, default 5).
     seen_net = set()
     for ev in findings_obj.get('network_activity') or []:
         if not isinstance(ev, dict):
@@ -1491,18 +1449,25 @@ def _extract_rededr_findings(block, file_info=None, payload_pids=None):
         if key in seen_net:
             continue
         seen_net.add(key)
+        matched = rules.match_category('network', {
+            'event': ev.get('event') or '',
+            'stack': ev.get('stack') or '',
+        })
+        if not matched:
+            continue
         out.append({
             'stage': 'dynamic',
             'tool': 'telemetry',
-            'rule': 'telemetry/network',
-            'severity': 'medium',
+            'rule': matched['id'],
+            'severity': matched['severity'],
             'indicator': f'{proto}:{remote}',
             'label': f'network {proto} {remote}',
         })
-        if len(seen_net) >= 5:
+        limit = matched['limit'] or 5
+        if len(seen_net) >= limit:
             break
 
-    # 6. Non-system file activity (up to 5).
+    # 6. Non-system file activity (up to rule limit, default 5).
     seen_files = set()
     for ev in findings_obj.get('file_operations') or []:
         if not isinstance(ev, dict):
@@ -1511,32 +1476,42 @@ def _extract_rededr_findings(block, file_info=None, payload_pids=None):
         if pids and ev_pid != 0 and ev_pid not in pids:
             continue
         path = str(ev.get('path') or '').strip()
-        if not path or _is_system_windows_path(path):
+        is_sys = not path or _is_system_windows_path(path)
+        if is_sys:
             continue
         low = path.lower()
         if low in seen_files:
             continue
         seen_files.add(low)
         op = str(ev.get('operation') or '').lower()
-        ind = 'CreateFileW'
+        file_op = 'CreateFileW'
         if 'write' in op:
-            ind = 'WriteFile'
+            file_op = 'WriteFile'
         elif 'delete' in op:
-            ind = 'DeleteFileW'
+            file_op = 'DeleteFileW'
         elif 'rename' in op:
-            ind = 'MoveFileExW'
+            file_op = 'MoveFileExW'
+        matched = rules.match_category('file', {
+            'operation': op,
+            'path': path,
+            'is_system_path': is_sys,
+        })
+        if not matched:
+            continue
+        ind = _resolve_rule_indicator(matched['indicator'], file_op=file_op) or file_op
         out.append({
             'stage': 'dynamic',
             'tool': 'telemetry',
-            'rule': 'telemetry/file-write',
-            'severity': 'medium',
+            'rule': matched['id'],
+            'severity': matched['severity'],
             'indicator': f'{ind}:{low}',
             'label': ind,
         })
-        if len(seen_files) >= 5:
+        limit = matched['limit'] or 5
+        if len(seen_files) >= limit:
             break
 
-    # 7. Non-system image loads (up to 5).
+    # 7. Non-system image loads (up to rule limit, default 5).
     md5_prefix = str((file_info or {}).get('md5') or '').strip().lower()
     seen_imgs = set()
     for ev in findings_obj.get('image_loads') or []:
@@ -1546,7 +1521,8 @@ def _extract_rededr_findings(block, file_info=None, payload_pids=None):
         if pids and ev_pid != 0 and ev_pid not in pids:
             continue
         img = str(ev.get('image_name') or '').strip()
-        if not img or _is_system_windows_path(img):
+        is_sys = not img or _is_system_windows_path(img)
+        if is_sys:
             continue
         low = img.lower()
         base = os.path.basename(img.replace('\\', '/')) or img
@@ -1562,16 +1538,36 @@ def _extract_rededr_findings(block, file_info=None, payload_pids=None):
         if low in seen_imgs:
             continue
         seen_imgs.add(low)
+        matched = rules.match_category('image', {
+            'image': img,
+            'is_system_path': is_sys,
+        })
+        if not matched:
+            continue
+        ind = _resolve_rule_indicator(matched['indicator'], base=base) or base
         out.append({
             'stage': 'dynamic',
             'tool': 'telemetry',
-            'rule': 'telemetry/user-image',
-            'severity': 'medium',
-            'indicator': base,
-            'label': f'user image {base}',
+            'rule': matched['id'],
+            'severity': matched['severity'],
+            'indicator': ind,
+            'label': f'user image {ind}',
         })
-        if len(seen_imgs) >= 5:
+        limit = matched['limit'] or 5
+        if len(seen_imgs) >= limit:
             break
+
+    # 8. Correlated behavioral chains (evaluated against fired rule IDs).
+    fired_ids = {f.get('rule', '').lower() for f in out if f.get('rule')}
+    for corr in rules.match_correlations(fired_ids):
+        out.append({
+            'stage': 'dynamic',
+            'tool': 'telemetry',
+            'rule': corr['id'],
+            'severity': corr['severity'],
+            'indicator': corr['indicator'],
+            'label': corr['indicator'],
+        })
 
     return out
 

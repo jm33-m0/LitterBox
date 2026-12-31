@@ -24,6 +24,9 @@ def create_app():
     app.config.update(config)
     app.name = config['application']['name']
 
+    from .utils.rules_loader import configure_rules_path
+    configure_rules_path((config.get('analysis') or {}).get('detection_rules_path'))
+
     # Create all necessary directories
     paths_to_create = {
         config['utils']['upload_folder'],

@@ -35,6 +35,7 @@ utils:
 
 
 analysis:
+  detection_rules_path: "Config/telemetry_rules.yaml"  # Shared YAML telemetry rules & Noisy-OR scoring profile (synced by emp3r0r via GET /api/rules)
   process:
     init_wait_time: 5        # Time in seconds to wait for initial process-tree startup
     execution_window: 0      # Default runtime observation window in seconds (0 = scan immediately after init; override at upload or per analysis)
