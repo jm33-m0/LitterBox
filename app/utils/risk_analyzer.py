@@ -349,7 +349,7 @@ def assess_detection(analysis_type='process', file_info=None,
         )
         active_buckets = det_buckets
         factors = _format_bucket_factors(det_buckets, prefix_mode='detection')
-    elif mem_actionable and (not hyg_actionable or mem_conf > hyg_conf):
+    elif mem_actionable:
         confidence = mem_conf
         score_model = SCORE_MODEL_FINDINGS_MEMORY
         threshold = 0.0
@@ -531,10 +531,21 @@ def _buckets_have_actionable(buckets):
     return any(b.get('max_severity') in actionable for b in (buckets or []))
 
 
+def _parse_region_int(value):
+    norm = _normalize_hex_key(value)
+    if not norm:
+        return 0
+    try:
+        return int(norm, 16)
+    except ValueError:
+        return 0
+
+
 def _score_findings(findings, dedup_regions=False):
     """Deduplicate findings, compute per-bucket confidence, and combine via Noisy-OR."""
     scoring = get_rules().scoring
     dedup = {}
+    region_items = []
     for idx, f in enumerate(findings):
         rule = str(f.get('rule') or '').strip().lower()
         if rule == 'elastic/process-termination-followed-by-deletion':
@@ -545,18 +556,27 @@ def _score_findings(findings, dedup_regions=False):
             continue
 
         bucket = _normalize_bucket_name(f.get('tool'))
-        region = _normalize_hex_key(f.get('region_base')) if dedup_regions else ''
-        if dedup_regions and region:
-            key = f'region:{region}'
-            resolved_bucket = 'memory'
+        region_addr = _parse_region_int(f.get('region_base')) if dedup_regions else 0
+        if dedup_regions and region_addr > 0:
+            region_size = _as_int(f.get('region_size'))
+            region_items.append({
+                'addr': region_addr,
+                'size': max(region_size, 0),
+                'weight': weight,
+                'severity': severity,
+                'stage': f.get('stage') or 'dynamic',
+                'label': f.get('label') or f.get('indicator') or rule,
+                'tool': bucket,
+            })
+            continue
+
+        indicator = str(f.get('indicator') or '').strip().lower()
+        clean_rule = rule[6:] if rule.startswith('falco/') else rule
+        if not clean_rule and not indicator:
+            key = f'anon:{idx}'
         else:
-            indicator = str(f.get('indicator') or '').strip().lower()
-            clean_rule = rule[6:] if rule.startswith('falco/') else rule
-            if not clean_rule and not indicator:
-                key = f'anon:{idx}'
-            else:
-                key = f'{bucket}|{clean_rule}|{indicator}'
-            resolved_bucket = bucket
+            key = f'{bucket}|{clean_rule}|{indicator}'
+        resolved_bucket = bucket
 
         existing = dedup.get(key)
         if existing is not None:
@@ -577,6 +597,46 @@ def _score_findings(findings, dedup_regions=False):
                 'stage': f.get('stage') or 'dynamic',
                 'label': f.get('label') or f.get('indicator') or rule,
                 'tools': [source_tool] if source_tool else [],
+            }
+
+    if region_items:
+        # Merge overlapping/sub-section memory findings (e.g., PE-Sieve module
+        # base +0x0 and Moneta/Patriot .text +0x1000) deterministically.
+        region_items.sort(key=lambda item: (item['addr'], -item['size']))
+        min_module_header_span = 0x2000
+        merged_regions = []
+        for item in region_items:
+            span = max(item['size'], min_module_header_span)
+            end = item['addr'] + span
+            if merged_regions and item['addr'] < merged_regions[-1]['end']:
+                prev = merged_regions[-1]
+                if item['weight'] > prev['weight']:
+                    prev['weight'] = item['weight']
+                    prev['severity'] = item['severity']
+                    if item['label']:
+                        prev['label'] = item['label']
+                if end > prev['end']:
+                    prev['end'] = end
+                if item['tool'] and item['tool'] not in prev['tools']:
+                    prev['tools'].append(item['tool'])
+            else:
+                merged_regions.append({
+                    'base': item['addr'],
+                    'end': end,
+                    'weight': item['weight'],
+                    'severity': item['severity'],
+                    'stage': item['stage'],
+                    'label': item['label'],
+                    'tools': [item['tool']] if item['tool'] else [],
+                })
+        for reg in merged_regions:
+            dedup[f"region:{format(reg['base'], 'x')}"] = {
+                'bucket': 'memory',
+                'weight': reg['weight'],
+                'severity': reg['severity'],
+                'stage': reg['stage'],
+                'label': reg['label'],
+                'tools': reg['tools'],
             }
 
     if not dedup:
@@ -984,6 +1044,7 @@ def _extract_patriot_findings(block):
             'severity': sev,
             'indicator': indicator,
             'region_base': base,
+            'region_size': _as_int(parsed.get('size_decimal') or parsed.get('size')),
             'label': etype or indicator,
         })
     return out
@@ -1079,6 +1140,7 @@ def _extract_moneta_findings(block):
                 'severity': _moneta_severity(annotation, perms=col1, explicit_sev=explicit_sev),
                 'indicator': f'{ind_prefix}{annotation}',
                 'region_base': base_hex,
+                'region_size': _as_int('0x' + m.group(2)),
                 'label': annotation,
             })
 
@@ -1137,6 +1199,18 @@ def _pe_sieve_dumped_bases(raw_text):
     return bases
 
 
+def _pe_sieve_summary_count(findings_obj, raw_text, field, label):
+    val = _as_int(findings_obj.get(field))
+    if val > 0:
+        return val
+    want = label.lower() + ':'
+    for line in str(raw_text or '').splitlines():
+        stripped = line.strip()
+        if stripped.lower().startswith(want):
+            return _as_int(stripped[len(want):].strip())
+    return 0
+
+
 def _extract_pe_sieve_findings(block):
     findings_obj = block.get('findings')
     if not isinstance(findings_obj, dict):
@@ -1145,14 +1219,32 @@ def _extract_pe_sieve_findings(block):
     raw_text = findings_obj.get('raw_output') or ''
     bases = _pe_sieve_dumped_bases(raw_text)
     if bases:
+        implanted_pe = _pe_sieve_summary_count(findings_obj, raw_text, 'implanted_pe', 'Implanted PE')
+        replaced = _pe_sieve_summary_count(findings_obj, raw_text, 'replaced', 'Replaced')
+        hooked = _pe_sieve_summary_count(findings_obj, raw_text, 'hooked', 'Hooked')
+        hdrs_mod = _pe_sieve_summary_count(findings_obj, raw_text, 'hdrs_modified', 'Hdrs Modified')
+        iat_hooks = _pe_sieve_summary_count(findings_obj, raw_text, 'iat_hooks', 'IAT Hooks')
+        pe_dumps_are_hooked = (
+            implanted_pe == 0
+            and replaced == 0
+            and (hooked > 0 or hdrs_mod > 0 or iat_hooks > 0)
+        )
         out = []
         for base, ext in bases:
-            kind = 'implanted_shc' if ext == '.shc' else 'implanted_pe'
+            if ext == '.shc':
+                kind = 'implanted_shc'
+                sev = explicit_sev or 'high'
+            elif pe_dumps_are_hooked:
+                kind = 'hooked'
+                sev = explicit_sev or 'medium'
+            else:
+                kind = 'implanted_pe'
+                sev = explicit_sev or 'high'
             out.append({
                 'stage': 'dynamic',
                 'tool': 'pe_sieve',
                 'rule': f'pe_sieve/{_slug_rule(kind)}',
-                'severity': explicit_sev or 'high',
+                'severity': sev,
                 'indicator': f'{kind} at 0x{base}',
                 'region_base': base,
                 'label': f'{kind} at 0x{base}',
@@ -1338,6 +1430,7 @@ def _extract_rededr_findings(block, file_info=None, payload_pids=None):
             'target_pid': target,
             'target_image': ev.get('target_image') or ev.get('target_process') or '',
             'protection': ev.get('protection') or ev.get('new_protection') or ev.get('allocation_protect') or '',
+            'size': _as_int(ev.get('size') or ev.get('region_size')),
             'stack': ev.get('stack') or '',
         })
         if not matched:

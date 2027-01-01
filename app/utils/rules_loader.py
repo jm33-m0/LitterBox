@@ -400,6 +400,15 @@ def _matches_rule(match: dict[str, Any], ev: dict[str, Any]) -> bool:
         if bool(unbacked_req) != is_unbacked_stack(ev.get('stack')):
             return False
 
+    min_size = int(match.get('min_size') or 0)
+    max_size = int(match.get('max_size') or 0)
+    if min_size > 0 or max_size > 0:
+        ev_size = int(ev.get('size') or 0)
+        if min_size > 0 and ev_size > 0 and ev_size < min_size:
+            return False
+        if max_size > 0 and ev_size > 0 and ev_size > max_size:
+            return False
+
     return True
 
 
@@ -518,14 +527,47 @@ def resolve_rules_path() -> Path:
 
 
 def set_rules_override(ruleset: TelemetryRuleSet | None) -> None:
-    """Override the active ruleset in-process (primarily for unit tests)."""
+    """Override the active ruleset in-process (on-the-fly API or unit tests)."""
     global _override
     with _lock:
         _override = ruleset
 
 
+def has_rules_override() -> bool:
+    """Return True when an in-memory API/test override is active."""
+    with _lock:
+        return _override is not None
+
+
 def reset_rules_override() -> None:
     set_rules_override(None)
+
+
+def apply_rules_yaml(text: str, persist: bool = False, source: str = '<api>') -> TelemetryRuleSet:
+    """Validate and activate custom YAML telemetry rules on the fly.
+
+    When ``persist`` is True, atomically writes the validated YAML to the
+    configured rules file path and clears any in-memory override so standard
+    file-mtime hot-reload continues to work. Otherwise installs the ruleset
+    live in memory immediately.
+    """
+    global _override, _cache_key, _cached_ruleset
+    rs = parse_rules_yaml(text, source=source)
+    with _lock:
+        if persist:
+            target = resolve_rules_path()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_name(target.name + '.tmp')
+            tmp.write_text(text, encoding='utf-8')
+            os.replace(tmp, target)
+            stat = target.stat()
+            rs = TelemetryRuleSet(rs.parsed_dict, text, str(target))
+            _override = None
+            _cache_key = (str(target), stat.st_mtime_ns, stat.st_size)
+            _cached_ruleset = rs
+        else:
+            _override = rs
+    return rs
 
 
 def get_rules(force_reload: bool = False) -> TelemetryRuleSet:

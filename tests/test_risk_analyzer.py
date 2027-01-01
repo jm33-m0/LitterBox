@@ -521,8 +521,8 @@ class TestNoisyORDetectionScoring(unittest.TestCase):
         pe_bucket = next(b for b in hyg['buckets'] if b['bucket'] == 'pe-info')
         self.assertEqual(pe_bucket['count'], 2)  # checksum + entropy only
 
-        # A single low self-alloc telemetry event must NOT block hygiene (Tier 3)
-        # or lock the primary model to findings/detection.
+        # Memory forensics (Tier 3) wins over static hygiene (Tier 2) when
+        # real-world detections are zero or low-only.
         low_dyn = {
             'rededr': {
                 'findings': {
@@ -541,11 +541,30 @@ class TestNoisyORDetectionScoring(unittest.TestCase):
             static_results=static_res,
             dynamic_results=low_dyn,
         )
-        self.assertEqual(kept['score_model'], SCORE_MODEL_FINDINGS_HYGIENE)
-        self.assertEqual(kept['confidence'], hyg['confidence'])
+        self.assertEqual(kept['score_model'], SCORE_MODEL_FINDINGS_MEMORY)
+        self.assertEqual(kept['confidence'], 0.550)
         self.assertEqual(kept['memory_score'], 0.550)
 
-        # Once hygiene is cleared, low self-alloc alone still allows findings/memory (Tier 2).
+        # Without memory forensics, low self-alloc alone still allows findings/hygiene (Tier 2).
+        low_only_dyn = {
+            'rededr': {
+                'findings': {
+                    'etwti_events': [
+                        {'action': 'ALLOCVM', 'calling_pid': 100, 'target_pid': 100},
+                    ],
+                },
+            },
+        }
+        hyg_with_low_dyn = assess_detection(
+            analysis_type='file',
+            file_info=file_info,
+            static_results=static_res,
+            dynamic_results=low_only_dyn,
+        )
+        self.assertEqual(hyg_with_low_dyn['score_model'], SCORE_MODEL_FINDINGS_HYGIENE)
+        self.assertEqual(hyg_with_low_dyn['confidence'], hyg['confidence'])
+
+        # Once hygiene is cleared, low self-alloc alone still allows findings/memory (Tier 3).
         mem_only = assess_detection(
             analysis_type='file',
             dynamic_results=low_dyn,
@@ -595,6 +614,48 @@ class TestNoisyORDetectionScoring(unittest.TestCase):
         self.assertEqual(det['confidence'], 0.900)
         self.assertEqual(det['level'], 'Critical')
         self.assertEqual(det['buckets'][0]['bucket'], 'checkplz')
+
+    def test_memory_region_overlap_and_pe_sieve_hooked_classification(self):
+        # Module base 0x7ffbcbc80000 (pe_sieve hooked DLL) + .text at 0x7ffbcbc81000
+        # (moneta modified code) must merge into ONE memory region (max=high 0.550),
+        # and pe_sieve hooked=1 with implanted_pe=0 must classify as medium Hooked.
+        dyn = {
+            'pe_sieve': {
+                'findings': {
+                    'total_suspicious': 1,
+                    'implanted_pe': 0,
+                    'replaced': 0,
+                    'hooked': 1,
+                    'raw_output': (
+                        'Hooked: 1\n'
+                        'Implanted PE: 0\n'
+                        'Dumped module to: C:\\LitterBox\\dumps\\7ffbcbc80000.sxs.dll\n'
+                    ),
+                },
+            },
+            'moneta': {
+                'findings': {
+                    'total_modified_code': 1,
+                    'raw_output': (
+                        '  0x00007ffbcbc81000:0x002e9000 | RX | Modified code\n'
+                    ),
+                },
+            },
+        }
+        res = assess_detection(analysis_type='file', dynamic_results=dyn)
+        self.assertEqual(res['score_model'], SCORE_MODEL_FINDINGS_MEMORY)
+        # Single merged region bucket (count=1, max=high => 0.550), not two regions.
+        self.assertEqual(len(res['buckets']), 1)
+        self.assertEqual(res['buckets'][0]['count'], 1)
+        self.assertAlmostEqual(res['confidence'], 0.550, places=3)
+
+        # Standalone hooked DLL without Moneta stays medium (0.200), not high implanted_pe (0.550).
+        hooked_only = assess_detection(
+            analysis_type='file',
+            dynamic_results={'pe_sieve': dyn['pe_sieve']},
+        )
+        self.assertEqual(hooked_only['score_model'], SCORE_MODEL_FINDINGS_MEMORY)
+        self.assertAlmostEqual(hooked_only['confidence'], 0.200, places=3)
 
     def test_cross_repo_parity_vectors(self):
         # Exact parity vectors verified against emp3r0r rounds/round_score_test.go:

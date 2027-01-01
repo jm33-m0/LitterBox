@@ -210,15 +210,83 @@ def api_risk_assessment(target):
     })
 
 
-@api_bp.route('/api/rules', methods=['GET'])
+@api_bp.route('/api/rules', methods=['GET', 'PUT', 'POST', 'DELETE'])
 @error_handler
 def api_detection_rules():
-    """Return the active YAML telemetry rules and scoring profile.
+    """Read, validate, hot-load, or reset the active YAML telemetry rules.
 
-    emp3r0r fetches this endpoint so its loop rules and Noisy-OR scoring stay
-    synchronized with LitterBox's active Config/telemetry_rules.yaml.
+    - GET /api/rules[?format=json]: return active YAML (or JSON summary).
+    - PUT|POST /api/rules[?persist=1][&dry_run=1]: validate and load custom
+      YAML rules on the fly. Accepts raw ``text/yaml`` body, JSON
+      ``{"yaml": "...", "persist": false, "dry_run": false}``, or multipart
+      file field ``file``.
+    - DELETE /api/rules: clear any live in-memory override and revert to the
+      rules file on disk.
     """
-    from app.utils.rules_loader import get_rules
+    from app.utils.rules_loader import (
+        apply_rules_yaml,
+        get_rules,
+        has_rules_override,
+        parse_rules_yaml,
+        reset_rules_override,
+    )
+
+    if request.method == 'DELETE':
+        reset_rules_override()
+        ruleset = get_rules(force_reload=True)
+        return jsonify({
+            'status': 'ok',
+            'override': False,
+            'sha256': ruleset.sha256,
+            'source': ruleset.source,
+            'rules_count': len(ruleset.rules),
+            'correlations_count': len(ruleset.correlations),
+        })
+
+    if request.method in ('PUT', 'POST'):
+        persist = request.args.get('persist', '').lower() in ('1', 'true', 'yes')
+        dry_run = request.args.get('dry_run', '').lower() in ('1', 'true', 'yes')
+        raw_yaml = ''
+
+        if 'file' in request.files:
+            uploaded = request.files['file']
+            raw_yaml = uploaded.read().decode('utf-8', errors='strict')
+        elif request.is_json:
+            body = request.get_json(silent=True) or {}
+            if not isinstance(body, dict):
+                return jsonify({'error': 'JSON body must be an object'}), 400
+            raw_yaml = str(body.get('yaml') or '')
+            if 'persist' in body:
+                persist = bool(body.get('persist'))
+            if 'dry_run' in body:
+                dry_run = bool(body.get('dry_run'))
+        else:
+            raw_yaml = request.get_data(as_text=True) or ''
+
+        try:
+            if dry_run:
+                ruleset = parse_rules_yaml(raw_yaml, source='<dry-run>')
+                return jsonify({
+                    'status': 'ok',
+                    'valid': True,
+                    'dry_run': True,
+                    'sha256': ruleset.sha256,
+                    'rules_count': len(ruleset.rules),
+                    'correlations_count': len(ruleset.correlations),
+                })
+            ruleset = apply_rules_yaml(raw_yaml, persist=persist, source='<api>')
+        except (ValueError, UnicodeDecodeError) as exc:
+            return jsonify({'error': str(exc)}), 400
+
+        return jsonify({
+            'status': 'ok',
+            'override': has_rules_override(),
+            'persisted': persist,
+            'sha256': ruleset.sha256,
+            'source': ruleset.source,
+            'rules_count': len(ruleset.rules),
+            'correlations_count': len(ruleset.correlations),
+        })
 
     ruleset = get_rules()
     if request.args.get('format', '').lower() == 'json':
@@ -226,6 +294,7 @@ def api_detection_rules():
             'version': ruleset.version,
             'sha256': ruleset.sha256,
             'source': ruleset.source,
+            'override': has_rules_override(),
             'scoring': ruleset.parsed_dict.get('scoring', {}),
             'rules': ruleset.rules,
             'correlations': ruleset.correlations,

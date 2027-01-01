@@ -61,6 +61,9 @@ def get_cached(item_path: str) -> Optional[dict]:
     if cached.get('_version') != CACHE_VERSION:
         return None
 
+    if cached.get('_rules_sha256') != _active_rules_sha256():
+        return None
+
     saved_sources = cached.get('_sources') or {}
     if saved_sources != _source_mtimes(item_path):
         return None
@@ -76,6 +79,7 @@ def store(item_path: str, summary: dict) -> None:
     cache_path = os.path.join(item_path, CACHE_FILE)
     payload = {
         '_version': CACHE_VERSION,
+        '_rules_sha256': _active_rules_sha256(),
         '_sources': _source_mtimes(item_path),
         'summary': summary,
     }
@@ -104,6 +108,14 @@ def invalidate(item_path: str) -> None:
 
 
 # ---- internals ---------------------------------------------------------
+
+
+def _active_rules_sha256() -> str:
+    try:
+        from app.utils.rules_loader import get_rules
+        return get_rules().sha256
+    except Exception:
+        return ''
 
 
 def _source_mtimes(item_path: str) -> Dict[str, int]:

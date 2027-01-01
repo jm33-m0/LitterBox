@@ -8,8 +8,10 @@ from tests._stubs import install_stubs
 install_stubs()
 
 from app.utils.rules_loader import (  # noqa: E402
+    apply_rules_yaml,
     configure_rules_path,
     get_rules,
+    has_rules_override,
     parse_rules_yaml,
     reset_rules_override,
     set_rules_override,
@@ -32,16 +34,26 @@ class TestYAMLRuleEngine(unittest.TestCase):
         self.assertGreater(len(rs.rules), 20)
         self.assertGreaterEqual(len(rs.correlations), 2)
 
-        # Self-RWX is high, self-RX protect is medium, self-RW alloc is low.
+        # Self-RWX is high when size >= 16KB (or omitted); tiny 4KB RWX falls through to low self-alloc.
         rwx = rs.match_category('memory', {
-            'operation': 'allocate', 'actor_pid': 100, 'target_pid': 100, 'protection': '64',
+            'operation': 'allocate', 'actor_pid': 100, 'target_pid': 100, 'protection': '64', 'size': 65536,
         })
         self.assertEqual((rwx['id'], rwx['severity']), ('telemetry/self-rwx', 'high'))
+
+        tiny_rwx = rs.match_category('memory', {
+            'operation': 'allocate', 'actor_pid': 100, 'target_pid': 100, 'protection': '64', 'size': 4096,
+        })
+        self.assertEqual((tiny_rwx['id'], tiny_rwx['severity']), ('telemetry/self-alloc', 'low'))
 
         rx = rs.match_category('memory', {
             'operation': 'protect', 'actor_pid': 100, 'target_pid': 100, 'protection': 'PAGE_EXECUTE_READ',
         })
         self.assertEqual((rx['id'], rx['severity']), ('telemetry/self-exec-protect', 'medium'))
+
+        rx_short = rs.match_category('memory', {
+            'operation': 'protect', 'actor_pid': 100, 'target_pid': 100, 'protection': 'r-x',
+        })
+        self.assertEqual((rx_short['id'], rx_short['severity']), ('telemetry/self-exec-protect', 'medium'))
 
         # lsass PROCESS_VM_READ is high; notepad PROCESS_VM_READ is low.
         lsass = rs.match_category('audit', {
@@ -120,6 +132,32 @@ rules:
             rs2 = get_rules()
             self.assertEqual(rs2.rules[0]['id'], 'telemetry/r2')
             self.assertNotEqual(rs1.sha256, rs2.sha256)
+
+    def test_apply_rules_yaml_and_summary_cache_invalidation(self):
+        from app.services.summary_cache import (
+            _active_rules_sha256,
+            get_cached,
+            store,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store(tmp, {'score': 0.5})
+            self.assertEqual(get_cached(tmp), {'score': 0.5})
+            sha_before = _active_rules_sha256()
+
+            custom_yaml = (
+                "version: 1\nrules:\n  - id: telemetry/live-api\n"
+                "    category: network\n    severity: high\n"
+                "    indicator: LiveAPI\n    match: {}\n"
+            )
+            rs = apply_rules_yaml(custom_yaml, persist=False, source='test-api')
+            self.assertTrue(has_rules_override())
+            self.assertNotEqual(rs.sha256, sha_before)
+            # Summary cache stamped with the previous rules SHA must auto-invalidate.
+            self.assertIsNone(get_cached(tmp))
+
+            reset_rules_override()
+            self.assertFalse(has_rules_override())
 
     def test_default_yaml_matches_emp3r0r_embedded_copy(self):
         emp_yaml = Path('/app/emp3r0r/core/internal/cc/detection/model/default_rules.yaml')
